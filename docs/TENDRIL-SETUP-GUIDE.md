@@ -1,6 +1,8 @@
 # TENDRIL Setup Guide for Beginners
 
-> This guide is for **v0.2.6**, the current release. v0.3.3 is a release candidate: [what it changes](V0.3.3.md).
+> **Kept for reference.** This guide is from TENDRIL 0.1, before pairing existed, and
+> sets everything up by hand. To set TENDRIL up today, follow
+> [Install](../README.md#install). The explanations of terms still hold.
 
 Control your AI coding agents (like Claude Code) from your Android phone.
 The agents run on your Linux computer. Your phone is only the remote control.
@@ -132,7 +134,7 @@ tailscale ip -4
 **Expected:** an address that starts with `100.`, for example:
 
 ```
-100.66.33.109
+100.64.0.7
 ```
 
 📝 **Write this address down.** You need it later.
@@ -257,7 +259,7 @@ The script asks 4 questions:
 
 | Question | What to type |
 |---|---|
-| `Computer's Tailscale name or 100.x IP` | The **computer's** address from Step A2. Example: `100.66.33.109` |
+| `Computer's Tailscale name or 100.x IP` | The **computer's** address from Step A2. Example: `100.64.0.7` |
 | `Your Linux username on that computer` | Your username from Step A3. Example: `bakrianoo` |
 | `Short name for this computer [home]` | Press **Enter** to keep `home` |
 | `TENDRIL folder on the computer [TENDRIL]` | Press **Enter** to keep `TENDRIL` |

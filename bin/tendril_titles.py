@@ -13,26 +13,53 @@ LOCALLY-DERIVED token (<= 48 chars), never terminal content — which is what
 keeps it allowed on the wire at all (CONTRACT §0 bans terminal titles and
 raw prompt text; `terminal_title` is never read here).
 
-Precedence (first that yields wins; resolve_agent is the one authority):
-  1. herdr        the pane's explicit Herdr label (`herdr pane rename`)
+Precedence (first that yields wins; resolve_agent is the one authority;
+v0.3.2 — the `llm` level joins between scheduler and the deriver):
+  1. herdr        the pane's explicit Herdr label (`herdr pane rename`),
+                  KEPT AT TOP for explicit renames — with one demotion: a
+                  label that equals the current manual rename is that
+                  rename's MIRROR (the rename flow echoes into herdr), so
+                  the manual/native recency tie-break governs and a newer
+                  harness-side rename is not silenced by the stale label.
+                  Herdr labels carry no provenance and no timestamp (audit
+                  §2.3), so an unexplained label still wins when nothing
+                  contradicts it — "human typed this" is a TENDRIL
+                  convention, never a herdr guarantee
   2. manual |     the MOST RECENT explicit human name: a TENDRIL rename
      native       (phone / host CLI) or the harness's own session name (Pi
                   `/name` / `--name`, Claude custom title)
   3. scheduler    title of the task that launched the pane
-  4. instruction  deterministic deriver on the first user turn
-  5. workspace    "<workspace label> · <Harness>" fallback
-  6. omit         the phone falls back to the harness name
+  4. llm          a model-generated name WITH provenance: the Pi-side
+                  extension (tendril-auto-name) appends a tendril-title
+                  marker {source:"llm"} beside each name it sets, and a
+                  host-side naming job may write source:"llm" cache
+                  entries. Below every human act, above the deterministic
+                  deriver; manual/native names are never marked llm; a
+                  --clear tombstone beats them like any other guess
+  5. instruction  deterministic deriver on the first user turn
+  6. workspace    "<workspace label> · <Harness>" fallback
+  7. omit         the phone falls back to the harness name
 
 Guesses are never names. Pi stores `/name` and an extension's
 setSessionName() identically, and TENDRIL's pre-0.2.6 extension wrote its
 own derived titles that way — so a heuristic fragment ("Is the absolute
 path") reached the phone labelled as the user's own native name, outranked
-everything and could never improve. The extension no longer names sessions
-itself; it only delivers names the host queued (a phone rename, a scheduled
-task title) and records a `tendril-title` provenance entry beside each.
-Legacy stored guesses are recognised (looks_auto_named) and re-derived.
-The level-5 salient-term summary is retired from session naming: two
-co-occurring words are not evidence of what a session is about.
+everything and could never improve. That extension no longer names
+sessions itself; it only delivers names the host queued (a phone rename,
+a scheduled task title) and records a `tendril-title` provenance entry
+beside each. Legacy stored guesses are recognised (looks_auto_named) and
+re-derived. The level-5 salient-term summary is retired from session
+naming: two co-occurring words are not evidence of what a session is
+about — and since v0.3.2, cached `summary`-source entries are NOT SERVED
+at all (_cache_valid treats them as invalid; a targeted `tendril naming
+migrate` stamps them dv=0), so the "UI gdk4"-class fragments disappear on
+the next resolve WITHOUT a DERIVER_VERSION bump.
+
+Automatic model naming (v0.3.2, opt-in default OFF) lives inside the Pi
+process: the vendored tendril-auto-name extension names on agent_settled
+from a bounded conversation excerpt, marks every name it sets with the
+tendril-title llm marker, and never renames a session a human named. The
+host reader above ranks such names below every human act.
 
 Stability: scheduler and instruction titles persist in
 ~/.local/state/tendril/session-titles.json (0600, keyed by the harness
@@ -40,7 +67,10 @@ session identity — transcript path or Claude UUID) and are not recomputed
 while DERIVER_VERSION is unchanged; an improved deriver re-derives each
 cached guess once. Pane reuse can never inherit a title: the cache is keyed
 by the session identity, and every entry also stores the session's start
-time — a mismatched start invalidates the entry.
+time — a mismatched start invalidates the entry. FORKED/CHILD SESSIONS
+NEVER INHERIT A PARENT'S TITLE: cache keys are per-session identities,
+backfill skips child layouts, the extensions refuse child sessions, and a
+fork simply re-derives (or falls back) from its own first instruction.
 
 Claude Code panes report agent_session {kind:"id", value:<uuid>} — no
 local path. Their transcript is located under ~/.claude/projects/*/<uuid>.jsonl
@@ -79,9 +109,12 @@ CHILD_TASK_CAP = 24                     # the short task label after the role
 
 RESOLVE_BUDGET_S = 1.5                  # whole-snapshot title budget
 
-SOURCES = ("manual", "herdr", "native", "scheduler", "instruction",
+SOURCES = ("manual", "herdr", "native", "scheduler", "llm", "instruction",
            "summary", "workspace")
 # Sources whose title is a deterministic GUESS (cached per deriver version).
+# `llm` is deliberately NOT here: its provenance is the tendril-title
+# marker / the entry's own source field, it is never re-derived by a
+# deriver bump, and cleared tombstones beat it like every other guess.
 DERIVED_SOURCES = ("instruction", "summary")
 # Bump whenever derive_title's output can change for the same input: every
 # cached derived title re-derives once under the new rules (v2: questions,
@@ -1037,8 +1070,8 @@ def pi_native_info(path):
     when unnamed), `ts` its epoch, `only` True when that entry is also the
     FIRST session_info in the file (the name was set once and never
     changed), `marker` the source a TENDRIL provenance entry recorded for
-    that exact name ("manual" / "scheduler") or None. Head + tail windows,
-    cached per mtime.
+    that exact name ("manual" / "scheduler" / "llm") or None. Head + tail
+    windows, cached per mtime.
 
     Pi stores `/name`, `--name` and an extension's setSessionName() as the
     SAME session_info entry — nothing in it says who wrote it. The marker
@@ -1054,8 +1087,10 @@ def pi_native_info(path):
         t = d.get("type")
         if t == "custom" and d.get("customType") == TITLE_MARKER:
             data = d.get("data")
+            # "manual"/"scheduler" = names the courier delivered; "llm" =
+            # a name the vendored auto-naming extension generated
             if isinstance(data, dict) and isinstance(data.get("name"), str) \
-                    and data.get("source") in ("manual", "scheduler"):
+                    and data.get("source") in ("manual", "scheduler", "llm"):
                 markers[sanitize_title(data["name"])] = data["source"]
             continue
         if t != "session_info":
@@ -1380,12 +1415,17 @@ def _cache_valid(entry, start):
     """Pane-reuse guard: the entry pins the session's own start; a session
     whose start differs (a reused pane, a new transcript) never inherits.
     A DERIVED entry is valid only for the deriver version that wrote it:
-    an improved deriver re-derives each cached guess exactly once."""
+    an improved deriver re-derives each cached guess exactly once.
+    `summary` is retired from naming entirely (v0.3.2): its cached entries
+    are NEVER served again — targeted invalidation, no DERIVER_VERSION
+    bump, so the "UI gdk4"-class fragments vanish on the next resolve."""
     if not isinstance(entry, dict):
         return False
     if not isinstance(entry.get("title"), str) or not entry["title"]:
         return False
     if entry.get("source") not in SOURCES:
+        return False
+    if entry.get("source") == "summary":
         return False
     if entry.get("source") in DERIVED_SOURCES \
             and entry.get("dv") != DERIVER_VERSION:
@@ -1580,15 +1620,25 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
     level only when every level above it yields nothing):
 
       1. herdr       the pane's explicit Herdr label (`herdr pane rename`)
+                     — EXCEPT a label equal to the current manual rename:
+                     that label is the rename's MIRROR, and the
+                     manual/native recency tie-break governs instead (a
+                     newer harness-side rename must not be silenced by
+                     the stale label; the mirror case reports the true
+                     manual/native source)
       2. manual /    the most recent EXPLICIT human name: a TENDRIL rename
          native      (phone / host CLI) or the harness's own session name
                      (Pi `/name` / `--name`, Claude custom title) — a Pi
                      rename made after a TENDRIL rename wins, and the reverse
       3. scheduler   the title of the task that launched the pane
-      4. instruction the deterministic deriver on the first user turn
+      4. llm         a model-generated name WITH provenance (tendril-title
+                     marker source llm beside the native name, or a
+                     source-llm cache entry): below every human act,
+                     above the deterministic deriver
+      5. instruction the deterministic deriver on the first user turn
                      (cached per deriver version, never recomputed within it)
-      5. workspace   "<workspace label> · <Harness>"
-      6. omit        the phone falls back to the harness name
+      6. workspace   "<workspace label> · <Harness>"
+      7. omit        the phone falls back to the harness name
 
     A heuristic is never allowed to outrank or overwrite a human name, and
     a guess is never presented as a human name. `titles` = the loaded cache
@@ -1605,17 +1655,23 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
     if start is None and claude_tx:
         start = _claude_session_start(claude_tx)
 
-    # 1 herdr
-    h = _herdr_title(agent)
-    if h:
-        return h, "herdr"
-
     cached = titles.get(key) if key else None
     valid = _cache_valid(cached, start)
     manual = cached if valid and cached.get("source") == "manual" else None
 
-    # 2 manual / native — the most recent explicit human act wins
+    # 1 herdr — top for explicit renames; the label that mirrors the
+    # current manual rename (the rename flow echoes into herdr) falls
+    # through to the recency logic below
+    h = _herdr_title(agent)
+    if h and not (manual and h == manual["title"]):
+        return h, "herdr"
+
+    # 2 manual / native — the most recent explicit human act wins. An
+    # llm-marked native name is NOT a human act: split it out for level 4.
     nat = _native_title(agent, key, titles, now, home=home)
+    nat_llm = None
+    if nat is not None and nat[1] == "llm":
+        nat_llm, nat = nat, None
     if manual and nat:
         n_title, n_source, n_ts = nat
         m_at = manual.get("at")
@@ -1643,7 +1699,16 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
             and not _sent_to_existing(pane, schedule_tasks, cached["title"]):
         return cached["title"], "scheduler"
 
-    # 4 instruction — cached guesses hold within one deriver version
+    # 4 llm — a model-generated name with provenance (the tendril-title
+    # marker source llm beside the native name, or a cache entry the
+    # naming job wrote): below every human act, above the deriver; a
+    # cleared tombstone beats it like every other guess
+    if nat_llm:
+        return nat_llm[0], "llm"
+    if valid and cached.get("source") == "llm":
+        return cached["title"], "llm"
+
+    # 5 instruction — cached guesses hold within one deriver version
     if valid and cached.get("source") in DERIVED_SOURCES:
         return cached["title"], cached["source"]
     tx_turns = []
@@ -1659,13 +1724,13 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
             _store(titles, key, t4, "instruction", start, pane)
             return t4, "instruction"
 
-    # 5 workspace fallback (deterministic; not persisted)
+    # 6 workspace fallback (deterministic; not persisted)
     wl = sanitize_title(workspace_label, 24) if workspace_label else None
     if wl:
         harness_disp = harness[:1].upper() + harness[1:] \
             if harness[:1].islower() else harness[:24]
         return "%s · %s" % (wl, harness_disp), "workspace"
-    # 6 omit — the phone falls back to the harness
+    # 7 omit — the phone falls back to the harness
     return None, None
 
 

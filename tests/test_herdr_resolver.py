@@ -101,6 +101,13 @@ class ResolverEnv(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for k in ("HERDR_BIN",):
             os.environ.pop(k, None)
+        # the suite's hermetic guard pins TENDRIL_HERDR_FIXED_DIRS to an
+        # empty dir (resolution must only ever land on the fake). These
+        # tests control the fixed dirs through the seam instead of the
+        # default (which includes the host's /usr/bin — a real stale
+        # herdr there would leak into every expectation). "~/.local/bin"
+        # keeps the discovery the tests pin while staying host-proof.
+        os.environ["TENDRIL_HERDR_FIXED_DIRS"] = "~/.local/bin"
 
     def set_path(self, *dirs):
         os.environ["PATH"] = os.pathsep.join(dirs)

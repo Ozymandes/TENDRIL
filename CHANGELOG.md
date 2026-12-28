@@ -2,6 +2,91 @@
 
 All notable changes to TENDRIL are documented here.
 
+## v0.3.3 — Nocturne (2026-12)
+
+Host 0.3.3 + **TENDRIL Link 0.3.3**. Everything since v0.2.6: the 0.3.0, 0.3.1
+and 0.3.2 lines were internal and are part of this one.
+
+**More than one machine**
+
+- One phone, up to eight computers, each with its own sessions, schedule,
+  notifications and identity key. The key checked while pairing is a machine's
+  identity from the first moment: two servers with the same name stay two.
+- `tendril pair <ssh-name>` adds a machine this computer can already ssh to, a
+  jump host in between included. It reads the way out of the local ssh
+  configuration, asks the machine for its own one-time code and passes on both
+  verified keys. The phone checks the jump host, then the machine behind it,
+  before anything is sent; it says which of the two refused, is closed, is
+  silent or is not who it was. It never uses Mosh where there is no way for it.
+- `tendril pair` works as a plain word on a headless machine. Closing the window
+  that shows a code withdraws the code.
+- A machine that comes back with another key is told as that, not as "no answer".
+- An unchanged host connects at once after a switch or an outage. It used to
+  stand as LINKING until it had news.
+
+**Machines without systemd**
+
+- `tendril keep`: scheduler, guardian and notifications in one foreground
+  process, for containers and minimal servers. One at a time, however often it is
+  started; it starts its notification process again, not itself: the machine's
+  start script does that (docs/HEADLESS.md). `--status` and `--stop`.
+- The phone is told why nothing schedules: the scheduler stopped, and when, or
+  never ran. A keeper that is gone is reported within a minute.
+- `./install --shared` for a machine other people work on: only TENDRIL's own
+  files, no Pi extension, no Herdr keybindings.
+- A host offers scheduling only while something there really runs the scheduler.
+  An installed timer file alone used to count.
+- Headless Debian and Ubuntu hosts without a desktop, Mosh or Tailscale.
+
+**Scheduling**
+
+- Edit, pause, resume, and repeat daily, weekly or at an interval, in the time
+  zone the task was made in. A stale edit is refused and nothing is overwritten.
+- Every occurrence that did not run is kept, with its reason and how many it
+  covers: the ten latest stretches of each repeating task, not only the last one.
+- A task runs at most once. A one-time task that came due while the host was off
+  runs when it is back, and says so. A repeating task never catches up: what it
+  missed is recorded and explained.
+
+**Consumption and capacity**
+
+- Tokens over 24 hours, 7 days and 30 days, by provider, model, host and session.
+- `tendril capacity --refresh`, on request and rate limited.
+
+**Entry**
+
+- A session that could not be entered says so on the phone, over Mosh as well.
+- Escape reaches the pane at once. It used to wait for a second of silence on the
+  screen, which a working agent never gives, and then arrived as Alt with the next key.
+- On a Samsung phone `tendril install` and `tendril --upgrade` switch on Termux's own
+  `enforce-char-based-input`: that keyboard otherwise keeps letters to itself.
+- Titles: automatic naming is optional and off by default; a person's name for a
+  session always wins.
+
+**TENDRIL Link**
+
+- Nocturne, a new interface throughout: Home as a twelve-hour dial, Live and
+  Topology for dozens of sessions, Dossier, Schedule, Capacity, Consumption,
+  pairing, Settings and Diagnostics.
+- A question takes you to the question: tapping the notification of a session that
+  needs an answer enters that exact pane. Everything else opens its own page.
+- Dossier names model, host, workspace and exact pane first.
+- A stop at a provider limit is shown as the present only while that provider is
+  spent; afterwards it is history, with its age.
+- A week of consumption is read from the daily record where hourly detail began
+  only later, and a chart says from when its record exists.
+- Home shows an update your own host offers, once per version, and only one this
+  phone can take.
+- Home fits one screen, dock included, from 360 x 780 dp up. The dock's ring says how
+  much of the plan is left; the selected session and its Dossier key are one inset.
+- A model in a provider's list opens its own page, over the period it was listed in.
+- Paste code opens a field at once when there is nothing usable to paste.
+
+Compatibility: a v0.2.x or v0.3.x phone keeps working with this host, and this
+phone works with older hosts; what one side lacks is not offered. Codes made by
+`tendril pair <ssh-name>` need TENDRIL Link 0.3.3 and its phone launcher (`tendril install`
+in Termux); an older app refuses them.
+
 ## v0.2.6 — Session identity you can trust, failures you can find (2026-11-01)
 
 Host 0.2.6 + **TENDRIL Link 0.2.5 (build 178)**. Two physical-device
@@ -264,7 +349,7 @@ Highlights:
   two central ideas at the top).
 
 The full physical certification matrix lives in
-[docs/PHYSICAL-VALIDATION-0.2.1.md](docs/PHYSICAL-VALIDATION-0.2.1.md).
+`docs/PHYSICAL-VALIDATION-0.2.1.md` in the TENDRIL Link repository.
 
 ## v0.2.0 — the handheld control plane (2026-10-13)
 

@@ -613,6 +613,31 @@ ensure_extra_keys() {
     return 0
 }
 
+# ensure_char_input - on a Samsung phone, `enforce-char-based-input = true`.
+# Termux tells the keyboard "no text field here" (TYPE_NULL); Samsung's stock
+# keyboard goes on composing words all the same, and Termux passes on only what
+# is committed, so letters stay in the keyboard and never reach the terminal
+# (termux-app#686; TerminalView.onCreateInputConnection names Samsung). This is
+# Termux's own switch for it. Any line of the user's about it, either way,
+# stands. Returns 0 when it wrote the line (a settings reload is due).
+ensure_char_input() {
+    _ci_props="$HOME/.termux/termux.properties"
+    case $(getprop ro.product.manufacturer 2>/dev/null) in
+        [Ss][Aa][Mm][Ss][Uu][Nn][Gg]) ;;
+        *) return 1 ;;
+    esac
+    if [ -f "$_ci_props" ] \
+       && grep -Eq '^[[:space:]]*enforce-char-based-input[[:space:]]*=' "$_ci_props"; then
+        return 1
+    fi
+    mkdir -p "$HOME/.termux" || return 1
+    # a file whose last line has no end would swallow ours
+    if [ -s "$_ci_props" ] && [ -n "$(tail -c 1 "$_ci_props")" ]; then
+        printf '\n' >> "$_ci_props" || return 1
+    fi
+    printf 'enforce-char-based-input = true\n' >> "$_ci_props"
+}
+
 # ensure_rc_path - append the ~/bin PATH line to ~/.bashrc only when absent.
 ensure_rc_path() {
     _ep_rc="$HOME/.bashrc"
@@ -716,6 +741,12 @@ fetch_asset agent "$SHA_AGENT" "$HOME/bin/agent"; _rc=$?
 [ "$_rc" -eq 0 ] && ROW_AGENT=updated
 [ "$_rc" -eq 1 ] && FAILED=1
 
+if ensure_char_input; then
+    echo "PHONE // keyboard: Samsung's keyboard now sends each letter as it is typed"
+    if command -v termux-reload-settings >/dev/null 2>&1; then
+        termux-reload-settings >/dev/null 2>&1 || true
+    fi
+fi
 if [ "$MODE" = upgrade ] && migrate_extra_keys; then
     # v0.2.2 rides the routine upgrade: repair TENDRIL's own pre-SHIFT
     # extra-keys row (Shift+Tab, the reasoning-effort toggle) so an

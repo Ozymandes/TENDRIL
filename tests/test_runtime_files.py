@@ -13,8 +13,8 @@ the root fix from both sides:
     (stubs for systemctl/launchctl/herdr on PATH, never the live host)
     must land every manifest file next to remote-agents, executable and
     byte-identical, record HERDR_BIN/HERDR_VERSION in the config, write
-    the services' service.env, and daemon-reload + enable --now both
-    timers. Uninstall removes exactly the manifest again.
+    the services' service.env, and daemon-reload, leaving both timers in the
+    state they were in (operator directive 2026-11-10). Uninstall removes exactly the manifest again.
 
 Hermetic: every write goes under a temp HOME; the repo is only read.
 """
@@ -236,16 +236,40 @@ class InstallCopyTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == "darwin",
                      "systemd timers: a launchd host installs none by design "
                      "(docs/MACOS.md) — covered on Linux")
-    def test_upgrade_ensures_both_timers_and_reports_state(self):
+    def test_upgrade_installs_both_timers_and_never_switches_them(self):
+        # operator directive 2026-11-10 (cf8b071): an upgrade writes the units
+        # and leaves enabled/disabled, active/inactive exactly as they were
         p = self.run_install("--upgrade")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls = self.log(self.systemctl_log)
         self.assertIn("--user daemon-reload", calls)
-        self.assertIn("--user enable --now tendril-schedule.timer", calls)
-        self.assertIn("--user enable --now tendril-guardian.timer", calls)
-        # state reported for both timers (the stub answers "active")
-        self.assertIn("scheduler: timer is active", p.stdout)
-        self.assertIn("guardian: timer is active", p.stdout)
+        for timer in ("tendril-schedule.timer", "tendril-guardian.timer"):
+            self.assertTrue(os.path.isfile(os.path.join(
+                self.home, ".config", "systemd", "user", timer)), timer)
+            for verb in ("enable", "start", "restart", "disable", "stop"):
+                self.assertFalse([c for c in calls if timer in c and " %s " % verb in " %s " % c],
+                                 "an upgrade ran %s on %s" % (verb, timer))
+            self.assertIn("--user is-active " + timer, calls)
+        self.assertEqual(p.stdout.count("states PRESERVED"), 2, p.stdout)
+
+    def test_a_shared_machine_gets_only_tendrils_own_files(self):
+        # a workbench other people work on: their Pi sessions load every
+        # extension in ~/.pi, and their Herdr reads the one config
+        herdr = os.path.join(self.home, ".config", "herdr", "config.toml")
+        os.makedirs(os.path.dirname(herdr))
+        with open(herdr, "w") as f:
+            f.write("# theirs\n")
+        self.env["TENDRIL_LINK_FETCH"] = "0"
+        for argv in (("--shared",), ("--upgrade",), ("--auto",)):      # chosen once, remembered
+            p = self.run_install(*argv)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("left as they are (shared machine)", p.stdout, argv)
+            self.assertFalse(os.path.exists(os.path.join(self.home, ".pi")), argv)
+            with open(herdr) as f:
+                self.assertEqual(f.read(), "# theirs\n", argv)
+        self.assertTrue(os.path.isfile(self.installed("remote-agents")))
+        top = sorted(n for n in os.listdir(self.home))
+        self.assertTrue(set(top) <= {".bashrc", ".cache", ".config", ".local", ".profile", ".zshrc"}, top)
 
     def test_units_reference_service_env(self):
         for unit in ("tendril-schedule.service", "tendril-guardian.service",

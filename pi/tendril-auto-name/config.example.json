@@ -1,0 +1,17 @@
+{
+  "provider": "zai",
+  "model": "glm-5.3-flash",
+  "reasoning": "low",
+  "maxTokens": 96,
+  "timeoutMs": 30000,
+  "maxRetries": 0,
+  "maxRetryDelayMs": 60000,
+  "cacheRetention": "none",
+  "automatic": false,
+  "cooldownMs": 300000,
+  "maxMessages": 6,
+  "maxMessageChars": 3000,
+  "maxConversationChars": 12000,
+  "maxTitleChars": 48,
+  "ticketPrefix": true
+}

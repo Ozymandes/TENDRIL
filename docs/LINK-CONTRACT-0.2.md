@@ -11,10 +11,23 @@ fixed-verb caller. Everything here is additive to snapshot v2; a 0.1.x phone
   Argv arrays on the phone; on the host, SSH flattens args into a shell
   string, so **every variable argument is regex-validated on both ends and
   single-quoted** by the launcher.
-- No raw prompt text, terminal content, cwd, titles, commands, paths, hostnames
+- No raw prompt text, terminal content, titles, commands, paths, hostnames
   of other machines, credentials or account identifiers in the snapshot.
   Scheduled prompt text appears ONLY in `schedule show <id>` output (the user
   wrote it) — never in `snapshot`.
+  **v0.3.1 narrow exception (user-approved 2026-11-07):** each session the
+  snapshot already lists may carry ONE optional field pair, `cwd` (its
+  absolute working directory, sanitised: absolute; control/format/bidi/
+  separator/surrogate/unassigned characters rejected; `.`/`..` components
+  rejected — no meaning-changing rewrites; only repeated slashes collapse
+  and a trailing slash strips; UTF-8 ≤ 512 bytes, else omitted) plus
+  `cwd_source: "session"|"pane"`. Disclosed to the already-authenticated
+  paired phone over the existing SSH forced-command channel only; it reveals
+  directory/project names and the home path/username. NOT disclosed: file
+  contents, directory listings, env, terminal titles, transcript text, the
+  `agent_session` mapping, or any session outside the snapshot. Precedent:
+  the notification resolve/focus reply already shipped the workspace path on
+  the same channel. Registered by the `session_cwd` capability token.
 - Every optional field is individually validated; a malformed optional field
   is dropped alone (never the agent / provider / task).
 - Never fabricate. Unknown ⇒ key absent.
@@ -33,6 +46,8 @@ fixed-verb caller. Everything here is additive to snapshot v2; a 0.1.x phone
                      started_at, context_tokens, output_tokens, cost_usd,
                      tool, tool_started_at, activity, last_event, trail —
                      and the v3 additions below sit beside them. */
+        "cwd": "/home/u/Projects/tendril",                      // v0.3.1, optional — absolute, sanitised; with "cwd_source" always
+        "cwd_source": "session|pane",                           // v0.3.1, optional — session = the transcript's own record; pane = Herdr's pane cwd; both fields together or neither
         "phase": "thinking|tool|editing|testing|reviewing",   // NEW, optional
         "events": [                                            // NEW, ≤ 12, newest last
           {"kind": "prompt|reply|tool|error|subagent", "tool": "bash", "at": 1791582990}
@@ -169,7 +184,10 @@ herdr finished notification (no duplicate).
 
 Snapshot `capabilities`: hosts that support these verbs add
 `"capabilities": ["schedule", "capacity"]` at top level; the phone hides
-CREATE / CANCEL when absent and says so (designed state).
+CREATE / CANCEL when absent and says so (designed state). v0.3.1 adds
+`session_cwd` when (and only when) at least one session in that document
+carries `cwd` (present-but-empty registers nothing; 64 KB shedding removes
+the token with the last cwd).
 
 ## 5 · Android model (core/)
 
@@ -339,3 +357,10 @@ A guess is never a name: the Pi extension no longer calls `setSessionName()` wit
 ### 8.3 Primary-session last-turn evidence
 
 An agent row adds `"last_stop": "error|aborted"` when the session's LAST recorded assistant turn stopped with an error / was aborted, no newer prompt followed, and Herdr does not report it `working`/`blocked`. It is evidence about the last turn, not a claim that the session is dead; Herdr's own `status` is unchanged.
+
+v0.3.1 adds two optional keys beside it, only when `last_stop` is present:
+
+- `"last_stop_detail"` — WHY the turn stopped, a closed vocabulary the HOST derives by pattern from the stop record's own status word and error text: `provider_limited` (HTTP 429, rate limit / usage limit / quota exceeded) · `overloaded` (529 / overloaded_error / 503 capacity) · `auth` (401/403, invalid api key, oauth expired) · `network` (connection reset/timeout, ECONN*, DNS) · `context_overflow` (context length / prompt too long) · `cancelled` (user abort) · `unknown` (recognised error text that matches no class). The error TEXT itself never crosses the wire and is never stored in host caches beyond the class; an error stop with no readable text omits the field (never guessed). `last_stop: "aborted"` always maps to `cancelled` (the recorded stop word IS the evidence). Unknown words are ignored by the phone.
+- `"last_stop_at"` — the stop record's own time (host epoch seconds), exact where the wire previously offered only the newest event.
+
+Sources: pi assistant messages (`stopReason` + `errorMessage` on one record) and Claude Code API-error records (`isApiErrorMessage: true`, failed request reports `stop_reason: "stop_sequence"`, error text in `message.content[].text` — normalised to an error stop). A failed TOOL call inside a turn is a timeline event, never a stop, and sets none of these keys. Pre-upgrade host caches carry no class word: the fields stay omitted for a stop scanned before the upgrade until the next stop is scanned (no forced rescan). Shedding: the trio (`last_stop`, `last_stop_detail`, `last_stop_at`) sheds as one unit with the other telemetry keys — after `cwd`, before titles (§11).

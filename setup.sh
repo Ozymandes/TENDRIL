@@ -1,5 +1,5 @@
 #!/bin/sh
-# TENDRIL host install (v0.2.1). Public command:  tendril install
+# TENDRIL host install. Public command:  tendril install
 # First bootstrap on a machine without TENDRIL (installs `tendril`, then
 # runs exactly this flow):
 #
@@ -18,7 +18,8 @@
 # TENDRIL_SRC (checkout dir), TENDRIL_SRC_PINNED=1 (use TENDRIL_SRC as it
 # is - never fetch/switch it; `tendril install` sets this for developer
 # checkouts), TENDRIL_REPO_URL, TENDRIL_YES=1 (answer yes to the Herdr
-# install question without a terminal), TENDRIL_NO_PAIR=1.
+# install question without a terminal), TENDRIL_NO_PAIR=1, TENDRIL_SHARED=1
+# (a machine other people work on: ./install --shared; remembered afterwards).
 
 set -u
 
@@ -111,7 +112,8 @@ except OSError:
     sys.exit(1)
 EOF
 }
-if ! sshd_up; then
+# a session that came in over SSH proves the server, whatever its port
+if [ -z "${SSH_CONNECTION:-}" ] && ! sshd_up; then
     if [ "$OS" = Darwin ]; then
         fail "SSH server is not running" "Enable it: System Settings > General > Sharing > Remote Login"
     fi
@@ -197,7 +199,8 @@ else
 fi
 
 # ---------------------------------------------------------------- install
-if ! sh "$SRC/install" --auto </dev/null >>"$LOG" 2>&1; then
+_how=--auto; [ "${TENDRIL_SHARED:-}" = 1 ] && _how=--shared
+if ! sh "$SRC/install" "$_how" </dev/null >>"$LOG" 2>&1; then
     printf '\n'
     tail -n 15 "$LOG" 2>/dev/null | sed 's/^/  /'
     fail "Install failed" "Full log: $LOG"
@@ -223,12 +226,19 @@ case $(hstate herdr.state) in
 esac
 for svc in scheduler guardian; do
     case $svc in scheduler) _label=Scheduler ;; *) _label=Guardian ;; esac
-    case $(hstate "$svc.state") in
+    _st=$(hstate "$svc.state")
+    # without a user service manager nothing can drive it here: said once, below
+    [ "$OS" = Linux ] && [ "$_st" != active ] && ! systemctl --user show-environment >/dev/null 2>&1 && _st=absent
+    case $_st in
         active) ok "$_label" ;;
-        absent) note "$_label: no user systemd session here - see docs/FIRST-INSTALL.md" ;;
-        *) note "$_label: $(hstate "$svc.state") - check: tendril service status" ;;
+        absent) KEEP=1 ;;
+        *) note "$_label: $_st - check: tendril service status" ;;
     esac
 done
+if [ "${KEEP:-}" = 1 ]; then
+    note "Scheduler, guardian and notifications are NOT running: this machine has no user services."
+    note "Start them and leave them running:  tendril keep     (from the start script: docs/HEADLESS.md)"
+fi
 if grep -q '^NTFY_TOPIC=..*' "$HOME/.config/remote-agents/notify.env" 2>/dev/null; then
     ok "Notifications" "private topic"
 else
@@ -236,6 +246,7 @@ else
 fi
 case $(hstate notify.state) in
     active) ;;
+    absent) [ "${KEEP:-}" = 1 ] || note "Notification watcher: absent - check: tendril service status" ;;
     *) note "Notification watcher: $(hstate notify.state) - check: tendril service status" ;;
 esac
 case $(hstate capacity.state) in

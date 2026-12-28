@@ -377,11 +377,14 @@ class PhoneLauncher(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         mosh = [c for c in self.calls() if c.startswith("mosh ")]
         self.assertEqual(len(mosh), 1)
-        # the remote command is `exec remote-agents enter '<id>'`, so the
-        # selector's Quit ends the session (no orphan mosh); this launch's
-        # link-open nonce is exported first (selector L over mosh)
+        # v0.3.3 EAGLE D2: the remote command runs `remote-agents enter
+        # '<id>'` and then EXITS with its status (the selector's Quit still
+        # ends the session - no orphan mosh); a failed entry stops with an
+        # explicit line first. This launch's link-open nonce is exported
+        # first (selector L over mosh).
         self.assertRegex(mosh[0], r"sh -lc export TENDRIL_LINK_NONCE=[0-9a-f]{16}; "
-                                  r"exec remote-agents enter 'w15:p1'$")
+                                  r"remote-agents enter 'w15:p1'; _er=\$\?; "
+                                  r".*session entry failed.*; exit \$_er$")
         # the remote shell receives the quoted id as one argument
         self.assertIn("remote-agents enter w15:p1", self.calls())
 

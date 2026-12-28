@@ -136,7 +136,9 @@ class BlinkHelp(unittest.TestCase):
             out = self.help_text(env)
             self.assertIn("Ctrl+Home bridge: default on.", out, env)
             self.assertIn("TENDRIL_DETACH_BRIDGE=0", out, env)
-            self.assertIn("Alt+Up: reserved for Pi.", out, env)
+            # The stale "Alt+Up reserved for Pi" note is gone: this host's
+            # Herdr config binds alt+up = previous workspace (verified).
+            self.assertIn("Alt+\u2191", out, env)
             self.assertNotIn("TENDRIL_TERMINAL=blink selects", out, env)
             self.assertIn("Detach keeps workspaces and agents.", out)
 

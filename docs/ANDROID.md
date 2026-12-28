@@ -1,15 +1,35 @@
 ## Android (Termux) setup
 
-> This guide is for **v0.2.6**, the current release. v0.3.3 is a release candidate: [what it changes](V0.3.3.md).
+## 0. The short way
 
-## 0. Pair your phone (fastest path)
+In Termux from F-Droid:
 
-On the host, run `tendril --pair`. It prints the host identity, the
-`TENDRIL1:` pairing code for the TENDRIL Link app (a scannable QR too,
-when `qrencode` is installed), the ntfy topic to subscribe to, and a
-paste-ready Termux setup block with every value filled in. Scan or paste
-the code in the app; it fills in the host. The manual steps below do the
-same thing by hand.
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ozymandes/TENDRIL/main/phone/setup.sh | sh
+```
+
+installs OpenSSH, Mosh, the `tendril` launcher and TENDRIL Link, and makes this
+phone's own SSH key. Then, on the computer:
+
+```sh
+tendril pair
+```
+
+and in TENDRIL Link scan the code, or paste it. The phone checks the computer's
+identity key, adds its own, and opens on that computer's Home. The code works once,
+for ten minutes, and carries a one-time secret: show it like a password.
+
+**Another computer:** the host selector at the top, *Add a machine*, and
+`tendril pair` there. **A server behind a jump host:** `tendril pair <ssh-name>`, on
+a computer that already logs in to it. The way there is kept in Termux in
+`~/.ssh/tendril.d/`, behind one `Include` line at the top of `~/.ssh/config`;
+nothing else in that file changes.
+
+When something does not work: Settings, Diagnostics in the app names the part.
+`tendril install` in Termux checks and repairs the phone's side.
+
+Everything below does the same by hand, for a phone without TENDRIL Link or for
+those who want to see each part.
 
 ## 1. Install the base
 
@@ -113,6 +133,21 @@ use Ctrl+B then D or restore the Alt+D detach binding.
 To check what your Termux keyboard sends, run `cat -v` in a plain Termux shell
 (not inside Herdr), then tap CTRL followed by HOME. The bridge recognizes
 `^[[1;5H`; `Ctrl+C` exits.
+
+## The keyboard
+
+Three things decide whether a key reaches the pane:
+
+- **Samsung's own keyboard** keeps composing words, and Termux passes on only what
+  is committed, so letters wait in the keyboard. Termux has a switch for it, which
+  `tendril install` and `tendril --upgrade` set on a Samsung phone:
+  `enforce-char-based-input = true` in `~/.termux/termux.properties`. A line of
+  your own about it is left as it is.
+- **Tapping the terminal does not open the keyboard inside a session.** Herdr
+  listens for the mouse, so a tap is a click (termux-app#5184). The toolbar's
+  `KEYBOARD` key opens it. No toolbar: `Volume Up` + `Q`.
+- **Escape** goes on 30 ms after it was pressed (host v0.3.3). Earlier hosts held it
+  back while an agent was drawing.
 
 ## Shift+Tab: the reasoning-effort toggle
 

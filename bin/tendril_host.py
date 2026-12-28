@@ -563,20 +563,38 @@ def _render_unit(body, python):
                   lambda m: m.group(1) + python, body, count=1)
 
 
+def _user_systemd_state(run=_run):
+    """The live systemd user manager's state word (running/degraded/...),
+    or '' when it does not answer. Read-only; accepts degraded because a
+    degraded manager still owns user units (same rule as backend())."""
+    try:
+        _rc, out, _err = run(["systemctl", "--user", "is-system-running"], 5)
+    except Exception:
+        return ""
+    return (out or "").strip()
+
+
 def refresh_schedule(pkg_dir, run=_run, dry_run=False, out=None,
                      home_dir=None, which=shutil.which, python=None,
-                     ensure=False):
+                     ensure=False, preserve=False, probe_manager=False):
     """Install/refresh the scheduler units (tendril-schedule.service and
     tendril-schedule.timer, LINK-CONTRACT-0.2 §3) beside the watcher unit,
     mirroring the watcher refresh: write each unit only when its content
     differs, daemon-reload only when something was written, and
     `enable --now` the timer only then (or when it is not active).
-    ensure=True (`./install --upgrade`): ALWAYS daemon-reload + enable
-    --now — a timer stopped out-of-band (e.g. during recovery testing)
-    must come back on the next upgrade (§7.4) — and the final timer state
-    is reported either way. A launchd host or a machine without a user
-    systemd is the documented no-op (macOS ticks by hand; docs/MACOS.md).
-    Never raises; 0 ok."""
+    ensure=True: ALWAYS daemon-reload + enable --now — a timer stopped
+    out-of-band (e.g. during recovery testing) must come back on the next
+    upgrade (§7.4). preserve=True (the upgrade path since the 2026-11-10
+    operator directive): install unit files content-diffed, daemon-reload
+    only when something was written, and NEVER enable/start — the
+    pre-deployment enabled/disabled and active/inactive states are
+    preserved and reported; disabled timers stay disabled across
+    upgrades. A launchd host or a machine without a user systemd is the
+    documented no-op (macOS ticks by hand; docs/MACOS.md). probe_manager=True
+    (the CLI path passes it for live runs): probe `systemctl --user
+    is-system-running` first; when no live user manager answers, keep the
+    unit files content-checked but do not daemon-reload/enable/start and
+    report truthfully with a manual tick command. Never raises; 0 ok."""
     out = out or sys.stdout
     if which("launchctl"):
         # launchd host (backend()'s precedence): macOS runs the tick by hand
@@ -584,7 +602,8 @@ def refresh_schedule(pkg_dir, run=_run, dry_run=False, out=None,
               " run `remote-agents schedule tick` by hand", file=out)
         return 0
     if not which("systemctl"):
-        print("  scheduler: no systemctl - enable tendril-schedule.timer by hand",
+        print("  scheduler: no systemd here - `tendril keep` runs it (and"
+              " the guardian and notifications); let this machine's start script start it",
               file=out)
         return 0
     unit_dir = os.path.join(home_dir or home(), ".config", "systemd", "user")
@@ -617,11 +636,39 @@ def refresh_schedule(pkg_dir, run=_run, dry_run=False, out=None,
         _atomic_write(dst, body, 0o600)
         print("  scheduler: installed %s" % name, file=out)
     if dry_run:
-        print("  [dry-run] scheduler: daemon-reload + enable --now %s"
-              % SCHEDULE_TIMER, file=out)
+        print("  [dry-run] scheduler: daemon-reload%s; activation per mode "
+              "(--preserve never enables/starts)" % (""
+              if ensure else " if written"), file=out)
+        return 0
+    if probe_manager:
+        mgr = _user_systemd_state(run)
+        if mgr not in ("running", "degraded"):
+            print("  scheduler: no live systemd user manager (%s) - unit files %s; "
+                  "timer NOT activated; run `remote-agents schedule tick` by hand"
+                  % (mgr or "unavailable",
+                     "installed" if changed else "unchanged"), file=out)
+            return 0
+        if mgr == "degraded":
+            print("  scheduler: systemd user manager degraded - continuing",
+                  file=out)
+    if preserve and not changed:
+        rc, state, _ = run(["systemctl", "--user", "is-active",
+                            SCHEDULE_TIMER], 5)
+        print("  scheduler: content unchanged - states preserved "
+              "(timer %s)" % state.strip(), file=out)
         return 0
     if changed or ensure:
         run(["systemctl", "--user", "daemon-reload"], 8)
+        if preserve:
+            _, state, _ = run(["systemctl", "--user", "is-active",
+                               SCHEDULE_TIMER], 5)
+            _, enabled, _ = run(["systemctl", "--user", "is-enabled",
+                                 SCHEDULE_TIMER], 5)
+            print("  scheduler: units installed - states PRESERVED "
+                  "(timer %s / %s; no activation)" % (state.strip(),
+                                                      enabled.strip()),
+                  file=out)
+            return 0
         rc, _, _ = run(["systemctl", "--user", "enable", "--now",
                         SCHEDULE_TIMER], 8)
         print("  scheduler: timer %s" % ("enabled" if rc == 0
@@ -637,6 +684,10 @@ def refresh_schedule(pkg_dir, run=_run, dry_run=False, out=None,
         if state.strip() == "active":
             print("  scheduler: timer active", file=out)
             return 0
+        if preserve:
+            print("  scheduler: timer %s - preserved (no activation; "
+                  "disabled timers stay disabled)" % state.strip(), file=out)
+            return 0
         rc, _, _ = run(["systemctl", "--user", "enable", "--now", SCHEDULE_TIMER], 8)
         print("  scheduler: timer was inactive - %s"
               % ("enabled" if rc == 0 else "enable FAILED"), file=out)
@@ -650,17 +701,23 @@ def refresh_schedule(pkg_dir, run=_run, dry_run=False, out=None,
 
 def refresh_guardian(pkg_dir, run=_run, dry_run=False, out=None,
                      home_dir=None, which=shutil.which, python=None,
-                     ensure=False):
+                     ensure=False, preserve=False, probe_manager=False):
     """Install/refresh the guardian units (tendril-guardian.service and
     tendril-guardian.timer, LINK-CONTRACT-0.2 §6) beside the scheduler
     units: write each unit only when its content differs, daemon-reload
     only when something was written, and `enable --now` the timer only
-    then (or when it is not active). ensure=True (`./install --upgrade`):
-    ALWAYS daemon-reload + enable --now and report the final state, so a
-    stopped guardian timer comes back on the next upgrade (§7.4). A
+    then (or when it is not active). ensure=True: ALWAYS daemon-reload +
+    enable --now and report the final state (§7.4). preserve=True (the
+    upgrade path since the 2026-11-10 operator directive): install units
+    content-diffed, daemon-reload only when written, NEVER enable/start —
+    disabled stays disabled, reported either way. A
     launchd host or a machine without a user systemd is the documented
     no-op (the guardian can be run by hand: `remote-agents health tick`).
-    Never raises; 0 ok.
+    probe_manager=True (the CLI path passes it for live runs): probe
+    `systemctl --user is-system-running` first; when no live user manager
+    answers, keep the unit files content-checked but do not
+    daemon-reload/enable/start and report truthfully with a manual tick
+    command. Never raises; 0 ok.
 
     Self-contained on purpose: refresh_schedule (the scheduler's own
     refresh) is left strictly alone so the two refreshes never conflict.
@@ -705,11 +762,39 @@ def refresh_guardian(pkg_dir, run=_run, dry_run=False, out=None,
         _atomic_write(dst, body, 0o600)
         print("  guardian: installed %s" % name, file=out)
     if dry_run:
-        print("  [dry-run] guardian: daemon-reload + enable --now %s"
-              % GUARDIAN_TIMER, file=out)
+        print("  [dry-run] guardian: daemon-reload%s; activation per mode "
+              "(--preserve never enables/starts)" % (""
+              if ensure else " if written"), file=out)
+        return 0
+    if probe_manager:
+        mgr = _user_systemd_state(run)
+        if mgr not in ("running", "degraded"):
+            print("  guardian: no live systemd user manager (%s) - unit files %s; "
+                  "timer NOT activated; run `remote-agents health tick` by hand"
+                  % (mgr or "unavailable",
+                     "installed" if changed else "unchanged"), file=out)
+            return 0
+        if mgr == "degraded":
+            print("  guardian: systemd user manager degraded - continuing",
+                  file=out)
+    if preserve and not changed:
+        _, state, _ = run(["systemctl", "--user", "is-active",
+                           GUARDIAN_TIMER], 5)
+        print("  guardian: content unchanged - states preserved "
+              "(timer %s)" % state.strip(), file=out)
         return 0
     if changed or ensure:
         run(["systemctl", "--user", "daemon-reload"], 8)
+        if preserve:
+            _, state, _ = run(["systemctl", "--user", "is-active",
+                               GUARDIAN_TIMER], 5)
+            _, enabled, _ = run(["systemctl", "--user", "is-enabled",
+                                 GUARDIAN_TIMER], 5)
+            print("  guardian: units installed - states PRESERVED "
+                  "(timer %s / %s; no activation)" % (state.strip(),
+                                                      enabled.strip()),
+                  file=out)
+            return 0
         rc, _, _ = run(["systemctl", "--user", "enable", "--now",
                         GUARDIAN_TIMER], 8)
         print("  guardian: timer %s" % ("enabled" if rc == 0
@@ -724,6 +809,10 @@ def refresh_guardian(pkg_dir, run=_run, dry_run=False, out=None,
         _, state, _ = run(["systemctl", "--user", "is-active", GUARDIAN_TIMER], 5)
         if state.strip() == "active":
             print("  guardian: timer active", file=out)
+            return 0
+        if preserve:
+            print("  guardian: timer %s - preserved (no activation; "
+                  "disabled timers stay disabled)" % state.strip(), file=out)
             return 0
         rc, _, _ = run(["systemctl", "--user", "enable", "--now",
                         GUARDIAN_TIMER], 8)
@@ -810,11 +899,28 @@ def remote_path_missing(names=("remote-agents",), shell=None, run=_run):
 def strip_block(text):
     """Remove our exact block (and the blank line we put before it). An
     edited or half-deleted block is the user's now and is left alone."""
-    return text.replace("\n" + BLOCK, "").replace(BLOCK, "")
+    if text.startswith(BLOCK + "\n"):              # led the file (leading=True)
+        text = text[len(BLOCK) + 1:]
+    while "\n" + BLOCK in text:
+        head, _, tail = text.partition("\n" + BLOCK)
+        # the newline is ours only where a blank line stood; else it ends
+        # the user's own line above the block
+        text = head + ("\n" if head and not head.endswith("\n") else "") + tail
+    return text.replace(BLOCK, "")
 
 
-def with_block(text):
-    """text with exactly one, current managed block appended (idempotent)."""
+def with_block(text, leading=False):
+    """text with exactly one, current managed block (idempotent): appended,
+    or with `leading` at the very top. ~/.bashrc needs the top: Debian and
+    Ubuntu ship one whose first statement returns for a non-interactive
+    shell, so a block at its end is never reached by `ssh host command` —
+    a stock server would answer every phone with "command not found". A
+    block an earlier install appended there is moved."""
+    if leading:
+        if text.startswith(BLOCK):
+            return text
+        base = strip_block(text)
+        return BLOCK + ("\n" + base if base else "")
     if BLOCK in text:
         return text
     base = text
@@ -836,7 +942,8 @@ def edit_rc(path, remove=False, dry_run=False, out=None, stamp=None):
         print("  skipped %s: %s" % (path, e.strerror), file=out)
         return False
     current = text or ""
-    new = strip_block(current) if remove else with_block(current)
+    new = strip_block(current) if remove else with_block(
+        current, leading=os.path.basename(path) == ".bashrc")
     if remove and text is None:
         return False
     if new == current:
@@ -918,14 +1025,18 @@ def main(argv=None):
             os.path.abspath(__file__))))
         py = _opt(argv, "--python", sys.executable)
         return refresh_schedule(pkg, dry_run=dry, python=py,
-                                ensure="--ensure" in argv)
+                                ensure="--ensure" in argv,
+                                preserve="--preserve" in argv,
+                                probe_manager=not dry)
     if words[:1] == ["guardian-unit"] and len(words) == 2 \
             and words[1] in ("install", "refresh"):
         pkg = _opt(argv, "--pkg", os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))))
         py = _opt(argv, "--python", sys.executable)
         return refresh_guardian(pkg, dry_run=dry, python=py,
-                                ensure="--ensure" in argv)
+                                ensure="--ensure" in argv,
+                                preserve="--preserve" in argv,
+                                probe_manager=not dry)
     if words[:1] == ["service"] and len(words) == 2:
         verb = words[1]
         b = backend(dry_run=dry)
@@ -969,6 +1080,11 @@ def main(argv=None):
             for path in remote_rc_files(every=(verb == "remove")):
                 changed |= edit_rc(path, remove=(verb == "remove"),
                                    dry_run=dry or verb == "plan")
+            if verb == "apply" and not dry:
+                # something later in the user's own files can still undo it
+                for label, names in sorted(remote_path_missing().items()):
+                    print("  %s: %s still not on PATH - a later line in the shell"
+                          " rc files resets PATH" % (label, " ".join(names)))
             return 1 if verb == "plan" and not changed else 0
     print(__doc__.strip().split("\n\n")[-1], file=sys.stderr)
     return 2

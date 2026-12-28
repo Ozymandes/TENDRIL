@@ -20,6 +20,26 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 bindings = importlib.util.module_from_spec(spec)
 loader.exec_module(bindings)
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hermetic                                            # noqa: E402
+
+
+def real_herdr_cli():
+    """The skip gate of the LIVE-CLI tests: a REAL installed herdr that
+    can actually validate a config (`config check` rc 0). The suite's
+    hermetic fake resolves on PATH but must never open this gate, and a
+    stale real CLI without the subcommand (e.g. /usr/bin/herdr 0.8.2)
+    cannot validate either — skip, never fail."""
+    found = shutil.which("herdr")
+    if not found or hermetic.is_suite_fake(found):
+        return False
+    try:
+        p = subprocess.run([found, "config", "check"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0
+
 
 def read_bytes(path):
     with open(path, "rb") as file:
@@ -182,7 +202,7 @@ class HerdrCapabilityProbe(unittest.TestCase):
         if before is not None:
             self.assertEqual(read_bytes(live_path), before)
 
-    @unittest.skipUnless(shutil.which("herdr"), "installed Herdr CLI unavailable")
+    @unittest.skipUnless(real_herdr_cli(), "installed Herdr CLI unavailable")
     def test_merged_config_with_implicit_default_conflict_passes_cli_check(self):
         source = '[keys] # existing key bindings\nnew_tab = "prefix+q"\n'
         plan = bindings.plan_detach(source, ctrl_home_supported=False)
@@ -356,7 +376,7 @@ class SwitchMerge(unittest.TestCase):
         self.assertIn("REFUSED=bad", out.getvalue())
         self.assertEqual(read_bytes(path), before)
 
-    @unittest.skipUnless(shutil.which("herdr"), "no herdr CLI here")
+    @unittest.skipUnless(real_herdr_cli(), "no herdr CLI here")
     def test_real_herdr_accepts_the_merged_user_config(self):
         merged, results = bindings.plan_switch(self.text, shutil.which("herdr"))
         self.assertEqual(verdicts(results)["keys.indexed.tabs"], ("ADD", ""))
@@ -373,15 +393,27 @@ class HelpTellsTheTruth(unittest.TestCase):
         spec = importlib.util.spec_from_loader(loader.name, loader)
         self.ra = importlib.util.module_from_spec(spec)
         loader.exec_module(self.ra)
+        # digit_rows derives the prefix LABEL from the config the help
+        # describes (HERDR_CONFIG_PATH) — pin it to the SAME fixture the
+        # rows are computed from, so the test proves the fixture's own
+        # prefix renders instead of depending on the operator's live
+        # ~/.config/herdr/config.toml (hermetic: the suite must pass the
+        # same way on every host).
+        env = mock.patch.dict(os.environ,
+                              {"HERDR_CONFIG_PATH": FIXTURE})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_user_config_help_says_tabs_not_workspaces(self):
         rows = dict(self.ra.digit_rows(read_text(FIXTURE)))
-        self.assertEqual(rows, {"Ctrl+B 1..9": "jump to tab", "Alt+1..9": "jump to tab"})
+        # The fixture prefix is ctrl+space: the label renders the REAL
+        # prefix, never an assumed Ctrl+B (the build-215 help bug).
+        self.assertEqual(rows, {"Ctrl+Space 1..9": "jump to tab", "Alt+1..9": "jump to tab"})
 
     def test_after_full_merge_help_says_workspaces(self):
         merged, _ = bindings.plan_switch("")
         rows = dict(self.ra.digit_rows(merged))
-        self.assertEqual(rows["Ctrl+B 1..9"], "jump to workspace")
+        self.assertEqual(rows["Ctrl+Space 1..9"], "jump to workspace")
         self.assertEqual(rows["Alt+1..9"], "jump to workspace")
         self.assertEqual(rows["Ctrl+1..9"], "jump to tab")
 

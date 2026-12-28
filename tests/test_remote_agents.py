@@ -135,7 +135,41 @@ class KeyReader(unittest.TestCase):
         read_line.assert_called_once_with("> ")
 
 
-class Panels(unittest.TestCase):
+HELP_CONFIG_FIXTURE = (
+    "[keys]\n"
+    'prefix = "ctrl+space"\n'
+    'detach = ["prefix+d", "alt+d", "ctrl+]"]\n'
+    'new_tab = ["prefix+c", "alt+t"]\n'
+    'switch_tab = ["prefix+1..9", "alt+1..9"]\n'
+    'next_tab = "prefix+n"\n'
+    'previous_tab = "prefix+p"\n'
+    'next_workspace = ["prefix+shift+n", "alt+down"]\n'
+    'previous_workspace = ["prefix+shift+p", "alt+up"]\n'
+    'split_horizontal = ["prefix+h", "alt+enter"]\n'
+    'close_pane = ["prefix+x", "alt+esc"]\n'
+    'help = "prefix+?"\n'
+)
+
+
+class _HerdrConfigFixture(unittest.TestCase):
+    """The help overlay advertises this host's REAL Herdr chords — read
+    from config.toml. Tests must pin a SYNTHETIC config (HERDR_CONFIG_PATH)
+    instead of depending on the operator's live ~/.config/herdr — the
+    same fixture test_help_reads_the_real_herdr_config uses."""
+
+    def setUp(self):
+        super().setUp()
+        d = tempfile.mkdtemp(prefix="tendril-help-config ")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "config.toml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(HELP_CONFIG_FIXTURE)
+        env = mock.patch.dict(os.environ, {"HERDR_CONFIG_PATH": path})
+        env.start()
+        self.addCleanup(env.stop)
+
+
+class Panels(_HerdrConfigFixture):
     def test_help_lists_selector_keys_default_bridge_and_opt_out(self):
         output = io.StringIO()
         with contextlib.ExitStack() as stack:
@@ -148,7 +182,9 @@ class Panels(unittest.TestCase):
                          "TENDRIL_DETACH_BRIDGE=0", "false/no/off/empty"):
             self.assertIn(expected, text)
         self.assertIn("Alt+↓", text)
-        self.assertNotIn("Alt+↑", text)
+        # Alt+Up is a real binding in this host's Herdr config (previous
+        # workspace) — verified operational, no longer desktop-only.
+        self.assertIn("Alt+↑", text)
 
     def test_help_pages_fit_phone_screen_including_any_key_prompt(self):
         for height in (22, 31):
@@ -916,3 +952,241 @@ class DashboardQuit(unittest.TestCase):
         rc, out = self.run_quit("q", tty_mode=False)
         self.assertEqual(rc, 0)
         self.assertEqual(out, "")
+
+
+class HelpKey(unittest.TestCase):
+    """H opens the Help overlay from the selector; ? keeps working; closing
+    it returns to exactly the previous menu state."""
+
+    def setUp(self):
+        self.master, self.slave = pty.openpty()
+        self._drain = subprocess.Popen(["cat"], stdin=self.master,
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+
+    def tearDown(self):
+        self._drain.kill()
+        self._drain.wait(5)
+        os.close(self.master)
+        os.close(self.slave)
+
+    def one_key_action(self, data):
+        with mock.patch.object(ra.sys, "stdout", io.StringIO()):
+            with ra.raw_terminal(self.slave):
+                os.write(self.master, data)
+                return ra.read_menu_action(True, self.slave)
+
+    def test_h_and_question_mark_are_single_key_actions(self):
+        for data in (b"h", b"H", b"?"):
+            with self.subTest(key=data):
+                self.assertEqual(self.one_key_action(data), ("line", data.decode()))
+
+    def test_other_letters_still_type_into_the_line(self):
+        # 'h' must never swallow a label being typed: letters that are not
+        # menu verbs stay text (only the verb set expanded). Typable letters
+        # need Enter — they are the line buffer, not a verb.
+        for ch in (b"g", b"x"):
+            with self.subTest(key=ch):
+                with mock.patch.object(ra.sys, "stdout", io.StringIO()):
+                    with ra.raw_terminal(self.slave):
+                        os.write(self.master, ch + bytes([13]))
+                        self.assertEqual(ra.read_menu_action(True, self.slave),
+                                         ("line", ch.decode()))
+
+    def test_menu_loop_opens_help_and_returns_to_the_same_state(self):
+        rows = [{"id": "w1", "focused": True}, {"id": "w2", "focused": False}]
+        with contextlib.ExitStack() as stack:
+            renders = []
+            stack.enter_context(mock.patch.object(
+                ra, "render",
+                side_effect=lambda rows_, note, selected: renders.append(selected)))
+            stack.enter_context(mock.patch.object(ra, "read_menu_action", side_effect=[
+                ("navigate", "down"),       # select w2 — the state to preserve
+                ("line", "h"),              # H opens Help
+                ("line", "q")]))            # then Q quits the menu
+            help_screen = stack.enter_context(mock.patch.object(ra, "help_screen"))
+            stack.enter_context(mock.patch.object(ra, "collect", return_value=rows))
+            self.assertEqual(ra.menu_loop(rows, tty_mode=True, fd=0), 0)
+        help_screen.assert_called_once_with()
+        # Renders: the opening frame (focused w1 = 0), after the navigate
+        # (w2 = 1), and after Help — the SAME selection (w2 = 1): Help
+        # consumed only its own key and changed nothing.
+        self.assertEqual(renders, [0, 1, 1])
+
+    def test_q_after_closing_help_quits_but_q_inside_help_does_not(self):
+        # help_screen consumes its own keys (wait_for_key): a Q pressed while
+        # Help is open closes Help and nothing else.
+        rows = [{"id": "w1", "focused": True}]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(ra, "render"))
+            stack.enter_context(mock.patch.object(ra, "read_menu_action", side_effect=[
+                ("line", "h"), ("line", "q")]))
+            real_wait = []
+
+            def fake_wait_for_key():
+                real_wait.append(1)         # the help's key: consumed here
+
+            stack.enter_context(mock.patch.object(ra, "wait_for_key",
+                                                  side_effect=fake_wait_for_key))
+            stack.enter_context(mock.patch.object(ra, "collect", return_value=rows))
+            # rc 0 and the action list consumed EXACTLY: the help's pages
+            # took their keys through wait_for_key (>= 1 page), and the
+            # menu's own "q" quit — a Q inside Help never leaked into the
+            # menu loop as a second quit (that would raise StopIteration).
+            rc = ra.menu_loop(rows, tty_mode=True, fd=0)
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(real_wait), 1)
+
+
+class HelpOverlay(_HerdrConfigFixture):
+    """The overlay's content: sections, the H advertisement, the close
+    contract, and the phone-screen fit."""
+
+    def render_help(self, width=48, height=24):
+        output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(output))
+            stack.enter_context(mock.patch.object(
+                ra.shutil, "get_terminal_size",
+                return_value=os.terminal_size((width, height))))
+            stack.enter_context(mock.patch.object(ra, "wait_for_key"))
+            ra.help_screen()
+        return output.getvalue()
+
+    def test_sections_split_menu_from_herdr_and_recovery(self):
+        text = ra.re.sub(r"\x1b\[[0-9;]*m", "", self.render_help())
+        for section in ("TENDRIL MENU", "TENDRIL ATTACH VIEW",
+                        "HERDR FULL CLIENT (RUN: herdr)", "TERMUX PRESS MECHANICS"):
+            self.assertIn(section, text)
+        # The overlay is reachable and closable by its documented keys:
+        self.assertIn("show this help", text)
+        self.assertIn("closes Help, menu intact", text)
+        # Mirror honesty: the menu's session view responds ONLY to detach.
+        self.assertIn("detach to selector", text)
+        self.assertIn("responds ONLY", text)
+        # Dependency-labelled bridge + its opt-out (the truth tests pin).
+        self.assertIn("detach (host bridge)", text)
+        self.assertIn("TENDRIL_DETACH_BRIDGE=0", text)
+        self.assertIn("false/no/off/empty", text)
+        self.assertIn("Ctrl+Home bridge: default on.", text)
+        self.assertIn("Alt+\u2193", text)
+        self.assertIn("Alt+\u2191", text)
+        self.assertIn("new shell in cwd", text)
+        self.assertIn("host/workspace info", text)
+        self.assertIn("quit selector", text)
+        self.assertIn("number + Enter", text)
+
+    def test_help_reads_the_real_herdr_config_not_assumed_defaults(self):
+        """SYNTHETIC: the in-Herdr chords come from config.toml — a
+        ctrl+space prefix must render Ctrl+Space, never a hardcoded Ctrl+B,
+        and every advertised chord must exist in the parsed config."""
+        fixture = (
+            "[keys]\n"
+            'prefix = "ctrl+space"\n'
+            'detach = ["prefix+d", "alt+d", "ctrl+]"]\n'
+            'new_tab = ["prefix+c", "alt+t"]\n'
+            'switch_tab = ["prefix+1..9", "alt+1..9"]\n'
+            'next_tab = "prefix+n"\n'
+            'previous_tab = "prefix+p"\n'
+            'next_workspace = ["prefix+shift+n", "alt+down"]\n'
+            'previous_workspace = ["prefix+shift+p", "alt+up"]\n'
+            'split_horizontal = ["prefix+h", "alt+enter"]\n'
+            'close_pane = ["prefix+x", "alt+esc"]\n'
+            'help = "prefix+?"\n'
+        )
+        import tempfile
+        d = tempfile.mkdtemp(prefix="tendril-help-config ")
+        path = os.path.join(d, "config.toml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(fixture)
+        keys = ra._herdr_keys(path)
+        self.assertEqual(keys["__prefix"], "ctrl+space")
+        self.assertEqual(ra._render_chord("prefix+c", keys), "Ctrl+Space c")
+        self.assertEqual(ra._render_chord("prefix+shift+n", keys), "Ctrl+Space Shift+n")
+        self.assertEqual(ra._render_chord("alt+esc", keys), "Alt+Esc")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(mock.patch.object(
+                ra.shutil, "get_terminal_size",
+                return_value=os.terminal_size((80, 24))))
+            stack.enter_context(mock.patch.object(ra, "wait_for_key"))
+            stack.enter_context(mock.patch.object(ra, "_herdr_config_path",
+                                                  return_value=path))
+            ra.help_screen()
+        text = ra.re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue())
+        for want in ("Ctrl+Space c", "Alt+T", "Ctrl+Space 1..9", "Alt+1..9",
+                     "Ctrl+Space d", "Ctrl+]", "Ctrl+Space ?",
+                     "Ctrl+Space Shift+n", "Alt+\u2193", "Alt+\u2191"):
+            self.assertIn(want, text)
+        # phantom keys must never come back: nothing renders under a
+        # prefix the config does not name
+        self.assertNotIn("Ctrl+B", text)
+        self.assertNotIn("workspace picker", text.lower())
+
+    def test_attach_hint_names_the_real_detach_chords(self):
+        """SYNTHETIC: the attach banner derives its detach hints from the
+        config (Ctrl+Space d), never a hardcoded Ctrl+B d."""
+        import tempfile
+        d = tempfile.mkdtemp(prefix="tendril-attach-hint ")
+        path = os.path.join(d, "config.toml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('[keys]\nprefix = "ctrl+space"\n'
+                    'detach = ["prefix+d", "alt+d", "ctrl+]"]\n')
+        rows = [{"id": "w1", "label": "tendril", "focused": True,
+                 "agents": [], "path": "", "rank": 3}]
+        buf = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "HERDR_ENV"}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+            stack.enter_context(mock.patch.object(ra, "_herdr_config_path",
+                                                  return_value=path))
+            stack.enter_context(mock.patch.object(ra, "save_last"))
+            stack.enter_context(mock.patch.object(ra, "run"))
+            stack.enter_context(mock.patch.object(ra, "_attach_session"))
+            stack.enter_context(mock.patch.object(ra, "HERDR_ENV", "", create=True))
+            stack.enter_context(contextlib.redirect_stdout(buf))
+            ra.attach(rows[0])
+        text = ra.re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
+        self.assertIn("Ctrl+Home", text)
+        self.assertIn("Ctrl+Space d", text)
+        self.assertIn("Alt+D", text)
+        self.assertNotIn("Ctrl+B", text)
+
+    def test_help_pages_fit_an_80x24_terminal(self):
+        output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(output))
+            stack.enter_context(mock.patch.object(
+                ra.shutil, "get_terminal_size",
+                return_value=os.terminal_size((80, 24))))
+            wait = stack.enter_context(mock.patch.object(ra, "wait_for_key"))
+            ra.help_screen()
+        pages = output.getvalue().split("\033[H\033[2J")[1:]
+        self.assertGreaterEqual(len(pages), 1)
+        self.assertEqual(wait.call_count, len(pages))
+        for page in pages:
+            plain = ra.re.sub(r"\x1b\[[0-9;]*m", "", page)
+            self.assertLessEqual(len(plain.splitlines()), 24)
+            for line in plain.splitlines():
+                self.assertLessEqual(len(line), 80)
+        self.assertIn("press any key to return", pages[-1])
+
+    def test_narrow_terminal_pages_like_the_menu_does(self):
+        output = self.render_help(width=34, height=22)
+        pages = output.split("\033[H\033[2J")[1:]
+        self.assertGreater(len(pages), 1)
+        for page in pages:
+            plain = ra.re.sub(r"\x1b\[[0-9;]*m", "", page)
+            self.assertLessEqual(len(plain.splitlines()), 22)
+            for line in plain.splitlines():
+                self.assertLessEqual(len(line), 34)
+
+    def test_selector_footer_advertises_help(self):
+        rows = [dict(row, label="workspace-0", agents=[], path="", rank=3,
+                     focused=False) for row in [{"id": "w1"}]]
+        buf = io.StringIO()
+        with mock.patch.object(ra, "tailscale_parts", return_value=("DOWN", "")):
+            with contextlib.redirect_stdout(buf):
+                ra.render(rows, selected=None)
+        self.assertIn("H Help", buf.getvalue())

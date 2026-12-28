@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -1657,6 +1658,89 @@ class ReconcileTests(Base):
         self.assertEqual(row["state"], ts.DONE)
         done = [t for t in sec["tasks"] if t["id"] == row["id"]]
         self.assertEqual(done[0]["state"], ts.DONE)
+
+
+class OverlappingTickTests(Base):
+    """D-W51-01: two ticks (or a tick and a phone poll) overlap. The later
+    one waits for the lock holding a picture of the world from BEFORE the
+    first one's launches."""
+
+    add = ReconcileTests.add
+
+    def two_ticks(self, target=None):
+        """Tick B asks for its snapshot, then loses the lock race to tick A,
+        whose launch creates the pane B has never seen."""
+        self.with_timer()
+        saved = self.add(**({"target": target} if target else {}))
+        world = {"panes": [pane("w15:p5", "idle")]}
+        sent = []
+        in_a, b_waiting = threading.Event(), threading.Event()
+
+        def launcher(task):
+            in_a.set()
+            b_waiting.wait(5)
+            time.sleep(0.2)                    # B is blocked on the lock now
+            sent.append(task["id"])
+            world["panes"] = [pane("w15:p5", "idle"),
+                              pane("w15:p9", "working")]
+            return True, "w15:p9", None
+
+        def stamped():
+            return dict(snap_of(list(world["panes"])),
+                        **{ts.TAKEN_AT: time.time()})
+
+        def run_b():
+            in_a.wait(5)
+            b_waiting.set()
+            ts.run_tick(self.store, now=NOW + 60, snap=stamped,
+                        capacity=cap_of(), launcher=launcher)
+        b = threading.Thread(target=run_b)
+        b.start()
+        ts.run_tick(self.store, now=NOW + 60, snap=stamped,
+                    capacity=cap_of(), launcher=launcher)
+        b.join(10)
+        return saved, sent
+
+    def test_overlapping_tick_never_ends_a_fresh_launch(self):
+        saved, sent = self.two_ticks()
+        self.assertEqual(sent, [saved["id"]])
+        row = self.row(saved)
+        self.assertEqual(row["state"], ts.RUNNING)
+        self.assertIsNone(row.get("failure"))
+
+    def test_poll_snapshot_from_before_the_launch_is_no_evidence(self):
+        self.with_timer()
+        saved = self.add()
+        before = dict(snap_of([]), **{ts.TAKEN_AT: time.time() - 5})
+        self.tick(snap=snap_of([]), now=NOW + 60, launcher=rec_launcher())
+        self.assertEqual(self.row(saved)["state"], ts.RUNNING)
+        self.assertEqual(ts.reconcile(self.store, NOW + 61, before), 0)
+        self.assertEqual(self.row(saved)["state"], ts.RUNNING)
+        # a snapshot asked for after it IS evidence
+        after = dict(snap_of([]), **{ts.TAKEN_AT: time.time() + 1})
+        self.assertEqual(ts.reconcile(self.store, NOW + 62, after), 1)
+        self.assertEqual(self.row(saved)["failure"], "session ended")
+
+    def test_two_tasks_for_one_pane_are_not_sent_together(self):
+        self.with_timer()
+        target = {"kind": "existing", "pane": "w15:p5", "harness": "pi"}
+        a = self.add(target=target, prompt="first")
+        b = self.add(target=target, prompt="second")
+        log = []
+        self.tick(snap=snap_of([pane("w15:p5", "idle")]), now=NOW + 60,
+                  launcher=rec_launcher(pane="w15:p5", log=log))
+        self.assertEqual(len(log), 1)
+        states = sorted([self.row(a)["state"], self.row(b)["state"]])
+        self.assertEqual(states, sorted([ts.READY, ts.RUNNING]))
+
+    def test_tick_without_herdr_changes_nothing(self):
+        self.with_timer()
+        saved = self.add()
+        summary, err = ts.run_tick(self.store, now=NOW + 60,
+                                   snap=lambda: None,
+                                   launcher=rec_launcher())
+        self.assertEqual((summary, err), (None, ts.E_NO_HERDR))
+        self.assertEqual(self.row(saved)["state"], ts.QUEUED)
 
 
 # ---------------------------------------------------------------------

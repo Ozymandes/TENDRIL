@@ -130,10 +130,12 @@ class Selector(unittest.TestCase):
     def test_footer_lists_the_interactive_actions_including_link(self):
         wide = frame(self.new, 48, 50, 0)
         narrow = frame(self.new, 34, 50, 0)
+        # H Help (the discoverability hint) joins the footer; at phone
+        # widths it groups onto its own line (the old five fit exactly).
         self.assertEqual(self.footer_items(wide), [
-            "N New   I Info   R Refresh   Q Quit   L Link"])
+            "N New   I Info   R Refresh   Q Quit   L Link", "H Help"])
         self.assertEqual(self.footer_items(narrow), [
-            "N New   I Info   R Refresh", "Q Quit   L Link"])
+            "N New   I Info   R Refresh", "Q Quit   L Link   H Help"])
         for text in (wide, narrow):
             for removed in ("P Project", "S Shell", "L Last", "T TestPush"):
                 self.assertNotIn(removed, text)
@@ -201,25 +203,27 @@ class Selector(unittest.TestCase):
     def test_phone_height_yields_paths_only_when_needed_to_fit(self):
         """Check actual phone geometry instead of requiring path suppression
         at a fixed workspace count: one extra row can preserve paths and art."""
+        # The H Help hint costs the footer one line on phone widths, so
+        # every probed height here shifts by exactly that one row.
         for n in (8, 11, 13):
-            out = frame(self.new, 48, 31, n)[len(CLEAR):]
-            self.assertIn("\u2580", out, f"{n} ws: compact mark missing at 48x31")
-            self.assertLessEqual(out.count("\n") + 1, 31, f"{n} ws: overflows 48x31")
+            out = frame(self.new, 48, 32, n)[len(CLEAR):]
+            self.assertIn("\u2580", out, f"{n} ws: compact mark missing at 48x32")
+            self.assertLessEqual(out.count("\n") + 1, 32, f"{n} ws: overflows 48x32")
             if "project-0" not in out:
-                self.assertGreater(out.count("\n") + 1 + n, 31,
+                self.assertGreater(out.count("\n") + 1 + n, 32,
                                    f"{n} ws: restoring paths should exceed phone height")
-            open_out = frame(self.new, 48, 22, n)[len(CLEAR):]
+            open_out = frame(self.new, 48, 23, n)[len(CLEAR):]
             # Include the input-prompt row, not just the rendered box. Paths
             # must yield even when only the caption (or no mark) can fit.
-            self.assertLessEqual(open_out.count("\n") + 1, 22,
+            self.assertLessEqual(open_out.count("\n") + 1, 23,
                                  f"{n} ws: menu and prompt overflow keyboard-open height")
             self.assertNotIn("project-0", open_out,
                              f"{n} ws: paths must yield to the menu and prompt")
 
-        one_more_row = frame(self.new, 48, 32, 8)[len(CLEAR):]
+        one_more_row = frame(self.new, 48, 33, 8)[len(CLEAR):]
         self.assertIn("\u2580", one_more_row)
         self.assertIn("project-0", one_more_row)
-        self.assertLessEqual(one_more_row.count("\n") + 1, 32)
+        self.assertLessEqual(one_more_row.count("\n") + 1, 33)
 
     def test_path_yield_never_fires_when_there_is_room(self):
         """Generous height: body below the masthead is unchanged."""
@@ -358,8 +362,29 @@ def pty_run(argv, env_extra, cols=54, lines=36, keys=b"q\n", timeout=20):
 
 
 def herdr_reachable():
+    """The PTY tests render the LIVE selector: they need a REAL herdr
+    client AND a server that actually answers (the class docstring's
+    promise — a client binary alone was never enough). Under the suite's
+    refusing fake (or any serverless host) this is False, so the tests
+    skip instead of failing — on every host, hermetically."""
     r = subprocess.run([sys.executable, CLI, "--detect"], capture_output=True, text=True)
-    return "chosen: /" in r.stdout
+    if "chosen: /" not in r.stdout:
+        return False
+    chosen = r.stdout.split("chosen: ", 1)[1].split()[0]
+    sys.path.insert(0, os.path.join(REPO, "tests"))
+    import hermetic
+    if hermetic.is_suite_fake(chosen):
+        return False                # the fake is not a server, ever
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    ld = SourceFileLoader("th_gate", os.path.join(REPO, "bin",
+                                                  "tendril_herdr.py"))
+    spec = importlib.util.spec_from_loader(ld.name, ld)
+    th = importlib.util.module_from_spec(spec)
+    ld.exec_module(th)
+    running, compat, _sver = th._status_facts(chosen, th.run_bounded,
+                                              th.STATUS_TIMEOUT_S)
+    return bool(running and compat)
 
 
 @unittest.skipUnless(herdr_reachable(), "no Herdr server/client here")

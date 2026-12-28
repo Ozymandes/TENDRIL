@@ -26,12 +26,19 @@ import tendril_enroll as te  # noqa: E402
 LAUNCHER = os.path.join(REPO, "phone", "tendril")
 
 
+# The suite pins PATH to its fakes, which used to skip every test below that
+# runs the real launcher; the tool is looked up where systems keep it.
+KEYGEN = shutil.which("ssh-keygen", path=os.pathsep.join((
+    os.environ.get("PATH", ""), "/usr/bin", "/bin", "/usr/local/bin",
+    "/opt/homebrew/bin")))
+
+
 def keypair(tmp):
     """A real ed25519 public key line (ssh-keygen when present, else a
     well-formed synthetic one)."""
-    if shutil.which("ssh-keygen"):
+    if KEYGEN:
         path = os.path.join(tmp, "k")
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "t",
+        subprocess.run([KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "t",
                         "-f", path], check=True, stdin=subprocess.DEVNULL)
         with open(path + ".pub") as f:
             return f.read().strip()
@@ -129,10 +136,10 @@ class Proof(EnrollEnv):
                 self.assertIsNone(te.verify_message(text, s["secret"]))
 
     def test_fingerprint_matches_openssh(self):
-        if not shutil.which("ssh-keygen"):
+        if not KEYGEN:
             self.skipTest("ssh-keygen not installed")
         pub = os.path.join(self.tmp, "k.pub")
-        ref = subprocess.run(["ssh-keygen", "-lf", pub], capture_output=True,
+        ref = subprocess.run([KEYGEN, "-lf", pub], capture_output=True,
                              text=True).stdout.split()[1]
         self.assertEqual(te.fingerprint_of_pubkey_line(self.key), ref)
 
@@ -197,11 +204,22 @@ class Process(EnrollEnv):
 STUB_SSH = """#!/bin/sh
 # succeed only once the host "accepted" the key (marker file)
 printf 'ssh %s\\n' "$*" >> "$REC"
+case "$*" in *PreferredAuthentications=none*)
+    # the look at a key through the jump host, before any login
+    case "$(cat "$REC.jump" 2>/dev/null)" in
+        refused) echo "sam@jump.example: Permission denied (publickey)." >&2; exit 255 ;;
+        closed)  echo "channel 0: open failed: administratively prohibited: open failed" >&2; exit 255 ;;
+        silent)  exit 255 ;;
+    esac
+    for a in "$@"; do case $a in UserKnownHostsFile=*) sed 's/^[^ ]*/seen/' "$HOSTKEY_LINE_FILE" > "${a#*=}" ;; esac; done
+    echo "Permission denied (none)." >&2; exit 255 ;;
+esac
 [ -f "$ACCEPTED" ] && exit 0
 exit 255
 """
 STUB_KEYSCAN = """#!/bin/sh
 printf 'ssh-keyscan %s\\n' "$*" >> "$REC"
+[ -f "$REC.jumpline" ] && { cat "$REC.jumpline"; exit 0; }
 cat "$HOSTKEY_LINE_FILE"
 """
 STUB_CURL = """#!/bin/sh
@@ -215,12 +233,12 @@ done
 """
 
 
-class PhoneVerb(EnrollEnv):
+class PhoneLauncher(EnrollEnv):
     """The real phone/tendril `enroll` verb with stub network tools."""
 
     def setUp(self):
         super().setUp()
-        if not shutil.which("ssh-keygen"):
+        if not KEYGEN:
             self.skipTest("ssh-keygen not installed")
         self.bindir = os.path.join(self.tmp, "bin")
         os.makedirs(self.bindir)
@@ -240,7 +258,7 @@ class PhoneVerb(EnrollEnv):
             f.write(self.host_line + "\n")
 
     def enroll(self, *args):
-        ssh_keygen_dir = os.path.dirname(shutil.which("ssh-keygen"))
+        ssh_keygen_dir = os.path.dirname(KEYGEN)
         env = {"HOME": self.home, "PATH": os.pathsep.join(
                    [self.bindir, ssh_keygen_dir, "/usr/bin", "/bin"]),
                "REC": self.files["rec"], "PUBLISHED": self.files["published"],
@@ -249,6 +267,8 @@ class PhoneVerb(EnrollEnv):
         return subprocess.run(["sh", LAUNCHER, "enroll", *args], env=env,
                               capture_output=True, text=True, timeout=120)
 
+
+class PhoneVerb(PhoneLauncher):
     def test_shell_proof_verifies_in_the_host_python(self):
         s = te.start("https://ntfy.sh")
         p = self.enroll("seeno@omarchy.tail1234.ts.net", "https://ntfy.sh",
@@ -270,6 +290,31 @@ class PhoneVerb(EnrollEnv):
             calls = f.read()
         self.assertIn("ntfy.sh/" + s["topic"], calls)
         self.assertIn("StrictHostKeyChecking=yes", calls)
+
+    def test_a_further_host_keeps_the_phones_default(self):
+        # what TENDRIL Link sends for every machine after the first
+        alias = os.path.join(self.home, ".config", "tendril", "alias")
+        os.makedirs(os.path.dirname(alias))
+        with open(alias, "w") as f:
+            f.write("seeno@first\n")
+        s = te.start("https://ntfy.sh")
+        args = ("seeno@omarchy.tail1234.ts.net", "https://ntfy.sh",
+                s["topic"], s["secret"], self.host_fp)
+        p = self.enroll(*args, "--keep-default")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.strip().splitlines()[-1], "ENROLL ok")
+        with open(alias) as f:
+            self.assertEqual(f.read(), "seeno@first\n")
+        # every login is held to the key that was verified, whatever ssh config says
+        with open(self.files["rec"]) as f:
+            logins = [ln for ln in f if ln.startswith("ssh ")]
+        self.assertTrue(logins and all(
+            "HostKeyAlias=omarchy.tail1234.ts.net" in ln for ln in logins), logins)
+        os.unlink(alias)                       # no default yet: this one becomes it
+        self.assertEqual(self.enroll(*args, "--keep-default").returncode, 0)
+        with open(alias) as f:
+            self.assertEqual(f.read().strip(), "seeno@omarchy.tail1234.ts.net")
+        self.assertEqual(self.enroll(*args, "--other").returncode, 2)
 
     def test_host_key_mismatch_refuses_before_publishing_anything(self):
         s = te.start("https://ntfy.sh")
@@ -314,6 +359,97 @@ class PhoneVerb(EnrollEnv):
     def test_wrong_arity_is_usage(self):
         p = self.enroll("seeno@host")
         self.assertEqual(p.returncode, 2)
+
+
+class PhoneRoute(PhoneLauncher):
+    """A machine behind a jump host: both keys are the code's, checked in
+    order, before anything is sent."""
+
+    def setUp(self):
+        super().setUp()
+        d = os.path.join(self.tmp, "jk")
+        os.makedirs(d)
+        line = keypair(d)
+        self.jump_fp = te.fingerprint_of_pubkey_line(line)
+        with open(self.files["rec"] + ".jumpline", "w") as f:
+            f.write("[jump.example]:1122 " + line + "\n")
+        s = te.start("https://ntfy.sh")
+        self.args = ["dev@workbench", "https://ntfy.sh", s["topic"], s["secret"], self.host_fp]
+        self.route = ["--route", "127.0.0.1:2222", "sam@jump.example:1122", self.jump_fp]
+        self.conf = os.path.join(self.home, ".ssh", "tendril.d", "workbench.conf")
+
+    def read(self, *parts):
+        with open(os.path.join(self.home, *parts)) as f:
+            return f.read()
+
+    def test_the_way_is_written_once_and_the_persons_config_is_kept(self):
+        os.makedirs(os.path.join(self.home, ".ssh"))
+        with open(os.path.join(self.home, ".ssh", "config"), "w") as f:
+            f.write("Host mine\n  HostName 10.0.0.9\n")
+        for _ in range(2):
+            p = self.enroll(*self.args, *self.route, "--keep-default")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.read(".ssh", "config"),
+                         "Include tendril.d/*.conf\nHost mine\n  HostName 10.0.0.9\n")
+        self.assertEqual(oct(os.stat(self.conf).st_mode & 0o777), "0o600")
+        real = shutil.which("ssh", path="/usr/bin:/usr/local/bin:/opt/homebrew/bin")
+        if real:                    # what ssh itself makes of the file
+            got = subprocess.run([real, "-F", self.conf, "-G", "workbench"],
+                                 capture_output=True, text=True).stdout
+            for want in ("hostname 127.0.0.1", "port 2222", "user dev",
+                         "hostkeyalias workbench", "proxyjump workbench.jump",
+                         "identitiesonly yes", "forwardagent no"):
+                self.assertIn(want + "\n", got)
+            self.assertRegex(got, r"stricthostkeychecking (yes|true)")
+            got = subprocess.run([real, "-F", self.conf, "-G", "workbench.jump"],
+                                 capture_output=True, text=True).stdout
+            for want in ("hostname jump.example", "port 1122", "user sam",
+                         "hostkeyalias workbench.jump"):
+                self.assertIn(want + "\n", got)
+        known = self.read(".ssh", "known_hosts").splitlines()
+        self.assertEqual(sorted(ln.split()[0] for ln in known), ["workbench", "workbench.jump"])
+
+    def assertNothingSent(self, p, word, rc):
+        self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.strip().splitlines()[-1], "ENROLL " + word)
+        self.assertFalse(os.path.exists(self.files["published"]))
+        self.assertFalse(os.path.exists(self.conf), "no half-made way stays behind")
+
+    def test_another_jump_host_is_refused_before_it_is_used(self):
+        self.route[3] = self.host_fp
+        self.assertNothingSent(self.enroll(*self.args, *self.route), "jump-hostkey", 5)
+        with open(self.files["rec"]) as f:
+            self.assertNotIn("ssh -o", f.read())
+
+    def test_another_machine_behind_the_right_jump_is_refused(self):
+        self.args[4] = self.jump_fp
+        self.assertNothingSent(self.enroll(*self.args, *self.route), "hostkey", 5)
+        self.assertNotIn("workbench ", self.read(".ssh", "known_hosts"))
+
+    def test_the_jump_hosts_answer_is_told_apart(self):
+        for mode, word, rc in (("refused", "jump-refused", 8), ("closed", "jump-closed", 8),
+                               ("silent", "unreachable", 4)):
+            with self.subTest(mode):
+                with open(self.files["rec"] + ".jump", "w") as f:
+                    f.write(mode)
+                p = self.enroll(*self.args, *self.route)
+                self.assertNothingSent(p, word, rc)
+                if mode == "refused":       # the public half, ready to hand over
+                    pub = " ".join(self.read(".ssh", "id_ed25519.pub").split()[:2])
+                    self.assertIn("ENROLL-KEY " + pub, p.stdout)
+                    self.assertNotIn("PRIVATE", p.stdout + p.stderr)
+
+    def test_route_arguments_are_validated(self):
+        for i, v in ((1, "127.0.0.1"), (1, "a b:22"), (1, "$(id):22"), (1, ""), (2, "-oProxyCommand=x"),
+                     (2, "jump.example:22"), (2, "a@b:c"), (3, "-"), (3, "SHA256:x")):
+            with self.subTest(i=i, v=v):
+                route = list(self.route)
+                route[i] = v
+                p = self.enroll(*self.args, *route)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertFalse(os.path.exists(self.files["rec"]))
+        self.args[4] = "-"                 # a routed code always carries its key
+        self.assertEqual(self.enroll(*self.args, *self.route).returncode, 2)
 
 
 if __name__ == "__main__":

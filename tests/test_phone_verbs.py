@@ -88,6 +88,14 @@ FLAG_SSH_STUB = (
     'case " $*" in *" --link-open-request"*) '
     '[ -n "${TENDRIL_FLAG_OPEN:-}" ] && printf \'open\\n\' ;; esac\n'
     'exit 0\n')
+# ssh stub that answers the new entry-outcome consume response
+# (outcome_v=1 + entry_rc=<TENDRIL_ENTRY_RC>, default 1).
+ENTRY_SSH_STUB = (
+    'printf \'ssh %s\\n\' "$*" >> "$TENDRIL_RECORD"\n'
+    'case " $*" in *" --link-open-request"*) '
+    'printf \'outcome_v=1\\nentry_rc=%s\\n\' "${TENDRIL_ENTRY_RC:-1}" '
+    ';; esac\n'
+    'exit 0\n')
 TERMUX_AM_STUB = ('printf \'termux-am %s\\n\' "$*" >> "$TENDRIL_RECORD"\n'
                   'exit 0\n')
 
@@ -207,11 +215,75 @@ class FixedVerbs(LauncherEnv):
                           + BATCH_CM +
                           " testhost remote-agents capacity --json"])
 
+    def test_capacity_refresh_is_one_fixed_batchmode_command(self):
+        expected = ["ssh -o BatchMode=yes -o ConnectTimeout=6 " + BATCH_CM +
+                    " testhost remote-agents capacity --refresh --json"]
+        p = self.run_launcher(["testhost", "capacity", "--refresh"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.calls(), expected)
+
+    def test_capacity_refresh_without_alias_uses_the_default_one(self):
+        p = self.run_launcher(["capacity", "--refresh"],
+                              TENDRIL_ALIAS="testhost")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(self.calls()[0].endswith(
+            " testhost remote-agents capacity --refresh --json"))
+
+    def test_capacity_refresh_takes_nothing_else(self):
+        for args in (["testhost", "capacity", "--refresh", "x"],
+                     ["testhost", "capacity", "--refresh;id"],
+                     ["testhost", "capacity", ""],
+                     ["capacity", "x"]):
+            p = self.run_launcher(args, TENDRIL_ALIAS="testhost")
+            self.assertEqual(p.returncode, 2, args)
+            self.assertEqual(self.calls(), [], args)
+
     def test_capacity_extra_arg_is_refused_without_dialing(self):
         p = self.run_launcher(["testhost", "capacity", "--json"])
         self.assertEqual(p.returncode, 2)
         self.assertEqual(self.calls(), [])
         self.assertIn("usage", p.stdout + p.stderr)
+
+    def test_usage_series_is_one_of_two_fixed_commands(self):
+        for win in ("24h", "7d"):
+            open(self.record, "w").close()
+            p = self.run_launcher(["testhost", "usage", win])
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(self.calls(), [
+                "ssh -o BatchMode=yes -o ConnectTimeout=6 " + BATCH_CM +
+                " testhost remote-agents usage --series " + win])
+        open(self.record, "w").close()
+        for args in (["usage"], ["usage", "30d"], ["usage", "24h;id"],
+                     ["usage", "24h", "x"]):
+            p = self.run_launcher(["testhost"] + args)
+            self.assertEqual(p.returncode, 2, args)
+            self.assertEqual(self.calls(), [], args)
+
+    def test_schedule_pause_resume_and_update_are_fixed_commands(self):
+        for args, remote in (
+                (["pause", GOOD_ID], "schedule pause '%s'" % GOOD_ID),
+                (["resume", GOOD_ID], "schedule resume '%s'" % GOOD_ID),
+                (["update", GOOD_ID, "eyJyZXYiOjF9"],
+                 "schedule update '%s' 'eyJyZXYiOjF9'" % GOOD_ID)):
+            open(self.record, "w").close()
+            p = self.run_launcher(["testhost", "schedule"] + args)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(self.calls(), [
+                "ssh -o BatchMode=yes -o ConnectTimeout=6 " + BATCH_CM +
+                " testhost remote-agents " + remote])
+
+    def test_schedule_update_refuses_bad_input_without_dialing(self):
+        for args in (["update", GOOD_ID], ["update", GOOD_ID, ""],
+                     ["update", GOOD_ID, "a'b"], ["update", GOOD_ID, "$(id)"],
+                     ["update", "t-1", "eyJ9"],
+                     ["update", GOOD_ID + "\nx", "eyJ9"],
+                     ["update", GOOD_ID, "eyJ9", "x"],
+                     ["pause", GOOD_ID, "x"], ["pause", "nope"],
+                     ["update", GOOD_ID, "A" * 16385]):
+            p = self.run_launcher(["testhost", "schedule"] + args)
+            self.assertEqual(p.returncode, 2, args)
+            self.assertEqual(self.calls(), [], args)
 
     def test_schedule_show_quotes_the_id_over_batchmode_ssh(self):
         p = self.run_launcher(["testhost", "schedule", "show", GOOD_ID])
@@ -853,3 +925,37 @@ class PostSessionReturn(LauncherEnv):
         out = self.run_in_pty(["testhost"], PREFIX=self.termux_prefix(),
                               TENDRIL_FAKE_PARENT_COMM="com.termux")
         self.assertNotIn("LOGIN-SHELL-READY", out)
+
+
+class EnterFailureIsVisible(LauncherEnv):
+    """v0.3.3 EAGLE D2: a failed `enter` must never look like "Termux opened
+    at its previous terminal" — mosh exits 0 whatever the remote did and
+    the session root used to hand off to a fresh login shell silently."""
+
+    def test_over_mosh_a_failed_enter_stops_with_an_explicit_line(self):
+        self.stub("ssh", ENTRY_SSH_STUB)
+        p = self.run_launcher(["testhost", "enter", "w2V:pD"],
+                              TENDRIL_REMOTE_RC="1",
+                              TENDRIL_ENTRY_PAUSE_S="1")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("session entry failed (exit 1)", p.stderr)
+        self.assertIn("remote-agents enter w2V:pD", self.calls())
+
+    def test_over_mosh_a_normal_end_says_nothing(self):
+        p = self.run_launcher(["testhost", "enter", "w2V:pD"], TENDRIL_REMOTE_RC="0")
+        self.assertNotIn("session entry failed", p.stdout + p.stderr)
+
+    def test_over_mosh_the_link_key_is_not_a_failure(self):
+        p = self.run_launcher(["testhost", "enter", "w2V:pD"], TENDRIL_REMOTE_RC="75")
+        self.assertNotIn("session entry failed", p.stdout + p.stderr)
+
+    def test_over_ssh_a_failed_enter_keeps_its_exit_status(self):
+        self.stub("mosh", 'printf \'mosh %s\\n\' "$*" >> "$TENDRIL_RECORD"\nexit 1\n')
+        p = self.run_launcher(["testhost", "enter", "w2V:pD"], TENDRIL_SSH_RC="2")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("session entry failed (exit 2)", p.stderr)
+
+    def test_other_interactive_modes_are_untouched(self):
+        self.stub("mosh", 'printf \'mosh %s\\n\' "$*" >> "$TENDRIL_RECORD"\nexit 1\n')
+        p = self.run_launcher(["testhost", "attach", "w2V"], TENDRIL_SSH_RC="2")
+        self.assertNotIn("session entry failed", p.stdout + p.stderr)

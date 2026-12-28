@@ -37,7 +37,8 @@ class PairingV3Contract(unittest.TestCase):
             code = tl.pairing_code_v3(
                 c["host"], c["ssh_target"], c["user"], c["ntfy_url"], c["topic"],
                 token=c["token"], enroll_topic=c["enroll_topic"],
-                enroll_secret=c["enroll_secret"], hostkey_fp=c["hostkey_fp"])
+                enroll_secret=c["enroll_secret"], hostkey_fp=c["hostkey_fp"],
+                address=c.get("address"), jump=c.get("jump"), jump_fp=c.get("jump_fp"))
             self.assertEqual(code, case["code"], case["name"])
             doc = tl.decode_pairing(code)
             self.assertEqual(doc["e"], c["enroll_topic"])

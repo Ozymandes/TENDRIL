@@ -28,11 +28,14 @@
 #   tendril <alias> snapshot      (remote-agents snapshot) over plain SSH —
 #                                 no TTY, no Mosh; read by the TENDRIL Link app
 #   tendril [<alias>] schedule show|cancel <id>
+#   tendril [<alias>] usage 24h|7d   recorded consumption series (JSON)
 #   tendril [<alias>] schedule add <payload>
+#   tendril [<alias>] schedule update <id> <payload>
+#   tendril [<alias>] schedule pause|resume <id>
 #                                 the host scheduler over plain SSH (no TTY,
 #                                 no Mosh): id is t-YYYYMMDD-8hex, payload is
 #                                 1..16384 base64url chars (A-Z a-z 0-9 _ -)
-#   tendril [<alias>] capacity   host capacity report (JSON) over plain SSH
+#   tendril [<alias>] capacity [--refresh]   host capacity report (JSON) over plain SSH
 #   tendril [<alias>] link-manifest
 #                                the staged Link build's manifest over plain
 #                                SSH (read-only; the Link app's update check)
@@ -65,6 +68,12 @@
 # propagates it, mosh does not — over mosh the request rides a host-side
 # file named by this launch's nonce instead (see link_nonce below).
 LINK_OPEN_STATUS=75
+
+# v0.3.3 EAGLE entry-outcome (C+B host-only): provisional exit status when a
+# patched host answers outcome_v=1 but its per-launch entry-outcome record
+# is absent/unreadable/expired/malformed (no existing table code is truthful;
+# approved by the contract owner for the host, Android golden follows).
+ENTRY_OUTCOME_UNAVAILABLE=70
 
 # Hex in `case` patterns is spelled out ([0123456789abcdef], never a-f):
 # bash 3.2 (macOS /bin/sh) matches bracket RANGES by locale collation, so
@@ -171,14 +180,102 @@ link_nonce() {
     return 0
 }
 
-# enroll_phone <user@host> <ntfy-url> <topic> <secret> <fp|-> - first-time
+# entry_nonce - 32 lowercase hex (128 bits) from /dev/urandom (empty when
+# unavailable). Names THIS launch's mosh entry-outcome record on the host;
+# separate from the 16-hex link nonce (whose format is pinned).
+entry_nonce() {
+    _enn=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    case "$_enn" in
+        *[!0123456789abcdef]* | "") return 0 ;;
+    esac
+    [ "${#_enn}" -eq 32 ] && printf '%s' "$_enn"
+    return 0
+}
+
+# enroll_phone <user@host> <ntfy-url> <topic> <secret> <fp|-> <keep> [<address> <jump|-> <jump-fp|->] - first-time
 # pairing (v0.2.1), run by TENDRIL Link after it scans the host's QR. Never
 # typed by hand. Pins the host key from the QR, writes the alias, publishes
 # this phone's PUBLIC key with a proof of the one-time secret, then waits
 # until the host has installed it. Last line: `ENROLL ok` or `ENROLL <why>`.
 enroll_fail() { echo "ENROLL $1"; [ -n "${2:-}" ] && echo "[tendril] $2" >&2; exit "$3"; }
+
+# write_route <alias> <user> <address> <jump|-> - the way to a machine that has
+# no address of its own for this phone (v0.3.3). One file per machine in
+# ~/.ssh/tendril.d, included first: nothing the person wrote is changed, and
+# removing the file removes the way. Only grammar-checked words get here.
+write_route() {
+    _w_dir="$HOME/.ssh/tendril.d"
+    (umask 077 && mkdir -p "$_w_dir") || return 1
+    {
+        printf 'Host %s\n  HostName %s\n  Port %s\n  User %s\n  HostKeyAlias %s\n' \
+            "$1" "${3%:*}" "${3##*:}" "$2" "$1"
+        printf '  HostKeyAlgorithms ssh-ed25519\n  StrictHostKeyChecking yes\n  UserKnownHostsFile ~/.ssh/known_hosts\n  IdentityFile ~/.ssh/id_ed25519\n  IdentitiesOnly yes\n  ForwardAgent no\n'
+        if [ "$4" != "-" ]; then
+            _w_at=${4#*@}
+            printf '  ProxyJump %s.jump\nHost %s.jump\n  HostName %s\n  Port %s\n  User %s\n  HostKeyAlias %s.jump\n' \
+                "$1" "$1" "${_w_at%:*}" "${_w_at##*:}" "${4%%@*}" "$1"
+            printf '  HostKeyAlgorithms ssh-ed25519\n  StrictHostKeyChecking yes\n  UserKnownHostsFile ~/.ssh/known_hosts\n  IdentityFile ~/.ssh/id_ed25519\n  IdentitiesOnly yes\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 15\n'
+        fi
+    } > "$_w_dir/$1.conf.new.$$" && chmod 600 "$_w_dir/$1.conf.new.$$" \
+        && mv -f "$_w_dir/$1.conf.new.$$" "$_w_dir/$1.conf" || return 1
+    _w_cfg="$HOME/.ssh/config"
+    if ! { [ -f "$_w_cfg" ] && head -n 1 "$_w_cfg" | grep -qxF 'Include tendril.d/*.conf'; }; then
+        { printf 'Include tendril.d/*.conf\n'; [ ! -f "$_w_cfg" ] || cat "$_w_cfg"; } \
+            > "$_w_cfg.new.$$" && chmod 600 "$_w_cfg.new.$$" && mv -f "$_w_cfg.new.$$" "$_w_cfg" || return 1
+    fi
+}
+
+# pin_key <name> <fp> <key line> - succeeds only when the line is the key with
+# that fingerprint; then <name> means that key and no other in known_hosts.
+pin_key() {
+    [ "$(printf '%s\n' "$3" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')" = "$2" ] || return 1
+    ssh-keygen -R "$1" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1
+    printf '%s %s\n' "$1" "$(printf '%s' "$3" | awk '{print $2, $3}')" >> "$HOME/.ssh/known_hosts"
+    chmod 600 "$HOME/.ssh/known_hosts" 2>/dev/null
+}
+
+# check_route - both machines of a routed code, before anything is sent. The
+# jump host first: its key is read without a login and must be the code's.
+# Then the machine's own key, read THROUGH the jump with no login attempted
+# there. Neither is ever trusted for having answered.
+check_route() {
+    if [ "$_e_jump" != "-" ]; then
+        _r_at=${_e_jump#*@}
+        _r_line=$(ssh-keyscan -t ed25519 -T 10 -p "${_r_at##*:}" "${_r_at%:*}" 2>/dev/null | grep -v '^#' | head -n 1)
+        [ -n "$_r_line" ] || enroll_fail jump-unreachable "cannot reach the jump host ${_r_at%:*}" 4
+        pin_key "$_e_host.jump" "$_e_jfp" "$_r_line" \
+            || enroll_fail jump-hostkey "the jump host presented a different key than the code - refusing" 5
+    fi
+    write_route "$_e_host" "${_e_target%%@*}" "$_e_addr" "$_e_jump" || enroll_fail ssh-dir "cannot write ~/.ssh" 3
+    _r_known="$HOME/.ssh/.tendril-seen.$$"
+    rm -f "$_r_known"
+    _r_err=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -o PreferredAuthentications=none -o ControlMaster=no -o ControlPath=none \
+        -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$_r_known" -o GlobalKnownHostsFile=/dev/null \
+        "$_e_target" true 2>&1 </dev/null)
+    _r_line=$(grep ' ssh-ed25519 ' "$_r_known" 2>/dev/null | head -n 1)
+    rm -f "$_r_known"
+    if [ -z "$_r_line" ]; then
+        rm -f "$HOME/.ssh/tendril.d/$_e_host.conf"       # no half-made way is left behind
+        [ "$_e_jump" = "-" ] && enroll_fail unreachable "cannot reach $_e_addr" 4
+        case $_r_err in
+            *"Permission denied"* | *"Too many authentication"*)
+                # not a secret: the one line the jump host's owner has to allow
+                echo "ENROLL-KEY $(awk '{print $1, $2}' "$HOME/.ssh/id_ed25519.pub" 2>/dev/null) tendril-phone"
+                enroll_fail jump-refused "the jump host does not know this phone yet" 8 ;;
+            *"administratively prohibited"* | *"open failed"* | *"forwarding failed"*)
+                enroll_fail jump-closed "the jump host does not lead to $_e_addr" 8 ;;
+        esac
+        enroll_fail unreachable "the jump host answers, the machine behind it does not" 4
+    fi
+    pin_key "$_e_host" "$_e_fp" "$_r_line" || {
+        rm -f "$HOME/.ssh/tendril.d/$_e_host.conf"
+        enroll_fail hostkey "$_e_host presented a different host key than the pairing QR - refusing" 5
+    }
+}
+
 enroll_phone() {
-    _e_target=$1 _e_url=$2 _e_topic=$3 _e_secret=$4 _e_fp=$5
+    _e_target=$1 _e_url=$2 _e_topic=$3 _e_secret=$4 _e_fp=$5 _e_keep=${6:-}
+    _e_addr=${7:-} _e_jump=${8:--} _e_jfp=${9:--}
     LC_ALL=C; export LC_ALL
     printf '%s' "$_e_target" | grep -qE '^[A-Za-z0-9._-]{1,64}@[A-Za-z0-9._-]{1,253}$' \
         || enroll_fail usage "bad ssh target" 2
@@ -190,6 +287,16 @@ enroll_phone() {
         || enroll_fail usage "bad enrollment secret" 2
     [ "$_e_fp" = "-" ] || printf '%s' "$_e_fp" | grep -qE '^SHA256:[A-Za-z0-9+/]{43}$' \
         || enroll_fail usage "bad host key fingerprint" 2
+    if [ -n "$_e_addr" ]; then
+        printf '%s' "$_e_target" | grep -qE '^[a-z_][a-z0-9_-]{0,31}@[A-Za-z0-9][A-Za-z0-9.-]{0,252}$' \
+            && printf '%s' "$_e_addr" | grep -qE '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}:[0-9]{1,5}$' \
+            && [ "$_e_fp" != "-" ] || enroll_fail usage "bad route" 2
+        if [ "$_e_jump" != "-" ]; then
+            printf '%s' "$_e_jump" | grep -qE '^[a-z_][a-z0-9_-]{0,31}@[A-Za-z0-9][A-Za-z0-9.-]{0,252}:[0-9]{1,5}$' \
+                && printf '%s' "$_e_jfp" | grep -qE '^SHA256:[A-Za-z0-9+/]{43}$' \
+                || enroll_fail usage "bad jump host" 2
+        fi
+    fi
     command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1 \
         || enroll_fail openssh "openssh is missing - run the TENDRIL phone setup again" 3
     _e_host=${_e_target#*@}
@@ -199,7 +306,10 @@ enroll_phone() {
             || enroll_fail keygen "could not create an SSH key" 3
     fi
     _e_known="-o StrictHostKeyChecking=yes"
-    if [ "$_e_fp" = "-" ]; then
+    _e_wait=6; [ "$_e_jump" = "-" ] || _e_wait=20          # two handshakes, one inside the other
+    if [ -n "$_e_addr" ]; then
+        check_route
+    elif [ "$_e_fp" = "-" ]; then
         _e_known="-o StrictHostKeyChecking=accept-new"   # host has no ed25519 key
     else
         _e_line=$(ssh-keyscan -t ed25519 -T 6 "$_e_host" 2>/dev/null | grep -v '^#' | head -n 1)
@@ -209,16 +319,21 @@ enroll_phone() {
         [ "$_e_got" = "$_e_fp" ] || enroll_fail hostkey \
             "$_e_host presented a different host key than the pairing QR - refusing" 5
         # the QR is the authority: drop any stale entry, pin the verified key
-        ssh-keygen -R "$_e_host" >/dev/null 2>&1
+        ssh-keygen -R "$_e_host" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1
         printf '%s\n' "$_e_line" >> "$HOME/.ssh/known_hosts"
         chmod 600 "$HOME/.ssh/known_hosts" 2>/dev/null
     fi
-    mkdir -p "$HOME/.config/tendril" || enroll_fail alias "cannot create ~/.config/tendril" 3
-    printf '%s\n' "$_e_target" > "$HOME/.config/tendril/alias.new.$$" \
-        && mv -f "$HOME/.config/tendril/alias.new.$$" "$HOME/.config/tendril/alias" \
-        || enroll_fail alias "cannot write ~/.config/tendril/alias" 3
+    # ssh obeys ~/.ssh/config and keyscan does not: whatever a HostName there
+    # says, only the machine holding the key just verified may answer.
+    _e_known="$_e_known -o HostKeyAlias=$_e_host"
+    if [ -z "$_e_keep" ] || [ ! -s "$HOME/.config/tendril/alias" ]; then
+        mkdir -p "$HOME/.config/tendril" || enroll_fail alias "cannot create ~/.config/tendril" 3
+        printf '%s\n' "$_e_target" > "$HOME/.config/tendril/alias.new.$$" \
+            && mv -f "$HOME/.config/tendril/alias.new.$$" "$HOME/.config/tendril/alias" \
+            || enroll_fail alias "cannot write ~/.config/tendril/alias" 3
+    fi
     # shellcheck disable=SC2086  # _e_known is a fixed option pair
-    if ssh -o BatchMode=yes -o ConnectTimeout=6 $_e_known "$_e_target" true 2>/dev/null; then
+    if ssh -o BatchMode=yes -o ConnectTimeout=$_e_wait $_e_known "$_e_target" true 2>/dev/null; then
         echo "ENROLL ok"; return 0            # already enrolled: nothing to publish
     fi
     _e_pub=$(cat "$HOME/.ssh/id_ed25519.pub" 2>/dev/null)
@@ -241,15 +356,18 @@ enroll_phone() {
     curl -fsS --max-time 15 -o /dev/null \
         -d "tendril-enroll-1 $_e_type $_e_b64 $_e_label $_e_proof" "$_e_url/$_e_topic" \
         || enroll_fail notify "could not reach the notification server $_e_url" 6
-    _e_n=0
-    while [ "$_e_n" -lt 45 ]; do          # ~90 s: the --pair waiter (2 s) or the guardian (30 s)
+    # ~90 s by the clock: the --pair waiter (2 s) or the guardian (30 s). Never by
+    # counting: a try through a jump host costs seconds, and TENDRIL Link gives up at 150.
+    _e_until=$(($(date +%s) + 90))
+    while [ "$(date +%s)" -lt "$_e_until" ]; do
         sleep 2
         # shellcheck disable=SC2086
-        if ssh -o BatchMode=yes -o ConnectTimeout=6 $_e_known "$_e_target" true 2>/dev/null; then
+        if ssh -o BatchMode=yes -o ConnectTimeout=$_e_wait $_e_known "$_e_target" true 2>/dev/null; then
             echo "ENROLL ok"; return 0
         fi
-        _e_n=$((_e_n + 1))
     done
+    # somebody may manage the logins there: the public line is what they need
+    echo "ENROLL-KEY $_e_type $_e_b64 tendril-phone"
     enroll_fail waiting "the host did not accept this phone - is the pairing QR still on screen? (tendril --pair)" 7
 }
 
@@ -377,7 +495,7 @@ no_alias_help() {
     echo "  set a default:  echo <alias> > ~/.config/tendril/alias"
     echo "                  (or: echo 'export TENDRIL_ALIAS=<alias>' >> ~/.bashrc)"
     echo "usage: tendril [<alias>] [attach|enter|resolve|focus|link <session-id>|snapshot] | tendril ssh <alias>"
-    echo "       tendril [<alias>] [schedule show|cancel <id> | schedule add <payload> | capacity | health | herdr restart | rename <pane> <title|--clear>] | tendril link"
+    echo "       tendril [<alias>] [schedule show|cancel|pause|resume <id> | schedule add <payload> | schedule update <id> <payload> | capacity [--refresh] | usage 24h|7d | health | herdr restart | rename <pane> <title|--clear>] | tendril link"
     echo "first time on a phone: tendril install, then scan the host's pairing QR in TENDRIL Link"
 }
 
@@ -414,8 +532,20 @@ case "${1:-}" in
         [ "$#" -eq 1 ] || { echo "usage: tendril install"; exit 2; }
         install_phone ;;
     enroll)
-        [ "$#" -eq 6 ] || { echo "usage: tendril enroll <user@host> <ntfy-url> <topic> <secret> <fp|->"; exit 2; }
-        enroll_phone "$2" "$3" "$4" "$5" "$6"
+        # --keep-default: the phone already has a default host and is adding
+        # another one; TENDRIL Link names the host on every later call.
+        # --route: the machine is known by a name here and reached at
+        # <address>, through <jump> when that is not "-" (v0.3.3).
+        _keep="" _ea="" _ej="-" _eg="-"
+        case "$#:${7:-}:${11:-}" in
+            6::) ;;
+            7:--keep-default:) _keep=1 ;;
+            10:--route:) _ea=$8 _ej=$9 _eg=${10} ;;
+            11:--route:--keep-default) _keep=1 _ea=$8 _ej=$9 _eg=${10} ;;
+            *) echo "usage: tendril enroll <user@host> <ntfy-url> <topic> <secret> <fp|-> [--route <address> <jump|-> <jump-fp|->] [--keep-default]"; exit 2 ;;
+        esac
+        [ "$#" -lt 10 ] || [ -n "$_ea" ] || { echo "ENROLL usage"; exit 2; }
+        enroll_phone "$2" "$3" "$4" "$5" "$6" "$_keep" "$_ea" "$_ej" "$_eg"
         exit $? ;;
     link)
         # LINK-CONTRACT-0.2 §4: NO args = LOCAL ONLY - fixed component,
@@ -468,6 +598,9 @@ ALIAS="${1:-$DEFAULT_ALIAS}"
 MODE=""
 ATTACH_ID=""
 SNAP_ETAG=""
+CAP_REFRESH=""
+SCHED_ARG2=""
+USAGE_WIN=""
 FORCE_SSH=""
 if [ "$1" = "ssh" ]; then
     ALIAS="${2:-$DEFAULT_ALIAS}"
@@ -483,8 +616,11 @@ else
             [ "$#" -eq 1 ] || { echo "usage: tendril [<alias>] link-manifest"; exit 2; }
             MODE="link-manifest"; ALIAS="$DEFAULT_ALIAS" ;;
         capacity)
-            [ "$#" -eq 1 ] || { echo "usage: tendril [<alias>] capacity"; exit 2; }
-            MODE="capacity"; ALIAS="$DEFAULT_ALIAS" ;;
+            { [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = "--refresh" ]; }; } || { echo "usage: tendril [<alias>] capacity [--refresh]"; exit 2; }
+            MODE="capacity"; ALIAS="$DEFAULT_ALIAS"; [ "$#" -eq 1 ] || CAP_REFRESH=1 ;;
+        usage)
+            [ "$#" -eq 2 ] || { echo "usage: tendril [<alias>] usage 24h|7d"; exit 2; }
+            MODE="usage"; ALIAS="$DEFAULT_ALIAS"; USAGE_WIN="$2" ;;
         health)
             [ "$#" -eq 1 ] || { echo "usage: tendril [<alias>] health"; exit 2; }
             MODE="health"; ALIAS="$DEFAULT_ALIAS" ;;
@@ -497,8 +633,8 @@ else
                 echo "usage: tendril [<alias>] herdr restart"; exit 2
             fi ;;
         schedule)
-            { [ "$#" -eq 2 ] || [ "$#" -eq 3 ]; } || { echo "usage: tendril [<alias>] schedule show|add|cancel <arg>"; exit 2; }
-            MODE="schedule"; ALIAS="$DEFAULT_ALIAS"; SCHED_SUB="${2:-}"; SCHED_ARG="${3:-}" ;;
+            { [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$2" = "update" ]; }; } || { echo "usage: tendril [<alias>] schedule show|add|cancel|pause|resume <arg> | update <id> <payload>"; exit 2; }
+            MODE="schedule"; ALIAS="$DEFAULT_ALIAS"; SCHED_SUB="${2:-}"; SCHED_ARG="${3:-}"; SCHED_ARG2="${4:-}" ;;
         rename)
             { [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; } || { echo "usage: tendril [<alias>] rename <pane> <title|--clear>"; exit 2; }
             MODE="rename"; ALIAS="$DEFAULT_ALIAS"; RENAME_PANE="${2:-}"; RENAME_TITLE="${3:-}" ;;
@@ -513,8 +649,11 @@ else
                     [ "$#" -eq 2 ] || { echo "usage: tendril [<alias>] link-manifest"; exit 2; }
                     MODE="link-manifest"; ALIAS="$1" ;;
                 capacity)
-                    [ "$#" -eq 2 ] || { echo "usage: tendril [<alias>] capacity"; exit 2; }
-                    MODE="capacity"; ALIAS="$1" ;;
+                    { [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = "--refresh" ]; }; } || { echo "usage: tendril [<alias>] capacity [--refresh]"; exit 2; }
+                    MODE="capacity"; ALIAS="$1"; [ "$#" -eq 2 ] || CAP_REFRESH=1 ;;
+                usage)
+                    [ "$#" -eq 3 ] || { echo "usage: tendril [<alias>] usage 24h|7d"; exit 2; }
+                    MODE="usage"; ALIAS="$1"; USAGE_WIN="$3" ;;
                 health)
                     [ "$#" -eq 2 ] || { echo "usage: tendril [<alias>] health"; exit 2; }
                     MODE="health"; ALIAS="$1" ;;
@@ -525,8 +664,8 @@ else
                         echo "usage: tendril [<alias>] herdr restart"; exit 2
                     fi ;;
                 schedule)
-                    { [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; } || { echo "usage: tendril [<alias>] schedule show|add|cancel <arg>"; exit 2; }
-                    MODE="schedule"; ALIAS="$1"; SCHED_SUB="${3:-}"; SCHED_ARG="${4:-}" ;;
+                    { [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$3" = "update" ]; }; } || { echo "usage: tendril [<alias>] schedule show|add|cancel|pause|resume <arg> | update <id> <payload>"; exit 2; }
+                    MODE="schedule"; ALIAS="$1"; SCHED_SUB="${3:-}"; SCHED_ARG="${4:-}"; SCHED_ARG2="${5:-}" ;;
                 rename)
                     { [ "$#" -eq 4 ] || [ "$#" -eq 5 ]; } || { echo "usage: tendril [<alias>] rename <pane> <title|--clear>"; exit 2; }
                     MODE="rename"; ALIAS="$1"; RENAME_PANE="${3:-}"; RENAME_TITLE="${4:-}" ;;
@@ -553,8 +692,18 @@ elif [ "$MODE" = "link-manifest" ]; then
     # the staged versionCode against its own. Nothing is installed.
     REMOTE_CMD="$REMOTE_BIN --phone-manifest"
 elif [ "$MODE" = "capacity" ]; then
-    # capacity is read-only and takes NO arguments: a fixed remote command.
+    # capacity is read-only: one of two fixed remote commands. --refresh asks
+    # the host for one bounded re-read (its own adapter intervals still hold);
+    # nothing the caller typed is ever forwarded.
     REMOTE_CMD="$REMOTE_BIN capacity --json"
+    [ -z "$CAP_REFRESH" ] || REMOTE_CMD="$REMOTE_BIN capacity --refresh --json"
+elif [ "$MODE" = "usage" ]; then
+    # two fixed read-only remote commands; the window is matched, not passed
+    case "$USAGE_WIN" in
+        24h) REMOTE_CMD="$REMOTE_BIN usage --series 24h" ;;
+        7d) REMOTE_CMD="$REMOTE_BIN usage --series 7d" ;;
+        *) echo "usage: tendril [<alias>] usage 24h|7d"; exit 2 ;;
+    esac
 elif [ "$MODE" = "health" ]; then
     # health is read-only and takes NO arguments: a fixed remote command
     # (contract §6.1; bounded probes server-side, ≤ 3 s).
@@ -566,8 +715,18 @@ elif [ "$MODE" = "herdr" ]; then
 elif [ "$MODE" = "schedule" ]; then
     # LINK-CONTRACT-0.2 §4: the sub and its argument are validated against
     # the contract regexes HERE, then single-quoted into the remote command.
+    # update (v0.3.3) is an id AND a payload, each held to its own rule.
+    SCHED_ID=""
+    if [ "$SCHED_SUB" = "update" ]; then
+        SCHED_ID="$SCHED_ARG"; SCHED_ARG="$SCHED_ARG2"
+        printf '%s' "$SCHED_ID" | grep -qE '^t-[0-9]{8}-[0-9a-f]{8}$' \
+            && [ "$(printf '%s' "$SCHED_ID" | wc -l)" -eq 0 ] || {
+            echo "usage: tendril [<alias>] schedule update <id> <payload>   (id: t-YYYYMMDD-8 lowercase hex)"
+            exit 2
+        }
+    fi
     case "$SCHED_SUB" in
-        show | cancel)
+        show | cancel | pause | resume)
             case "$SCHED_ARG" in
                 t-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef]) ;;
                 *)
@@ -575,14 +734,14 @@ elif [ "$MODE" = "schedule" ]; then
                     exit 2 ;;
             esac
             REMOTE_CMD="$REMOTE_BIN schedule $SCHED_SUB '$SCHED_ARG'" ;;
-        add)
+        add | update)
             case "$SCHED_ARG" in
                 "" | *[!A-Za-z0-9_-]*)
-                    echo "usage: tendril [<alias>] schedule add <payload>   (1..16384 base64url chars: A-Z a-z 0-9 _ -)"
+                    echo "usage: tendril [<alias>] schedule $SCHED_SUB <payload>   (1..16384 base64url chars: A-Z a-z 0-9 _ -)"
                     exit 2 ;;
             esac
             if [ "${#SCHED_ARG}" -gt 16384 ]; then
-                echo "usage: tendril [<alias>] schedule add <payload>   (1..16384 base64url chars: A-Z a-z 0-9 _ -)"
+                echo "usage: tendril [<alias>] schedule $SCHED_SUB <payload>   (1..16384 base64url chars: A-Z a-z 0-9 _ -)"
                 exit 2
             fi
             # LINK-CONTRACT-0.2 §7.3: a payload that carries a `target`
@@ -616,9 +775,13 @@ elif [ "$MODE" = "schedule" ]; then
                     exit 2
                 fi
             fi
-            REMOTE_CMD="$REMOTE_BIN schedule add '$SCHED_ARG'" ;;
+            if [ "$SCHED_SUB" = "update" ]; then
+                REMOTE_CMD="$REMOTE_BIN schedule update '$SCHED_ID' '$SCHED_ARG'"
+            else
+                REMOTE_CMD="$REMOTE_BIN schedule add '$SCHED_ARG'"
+            fi ;;
         *)
-            echo "usage: tendril [<alias>] schedule show|add|cancel <arg>"
+            echo "usage: tendril [<alias>] schedule show|add|cancel|pause|resume <arg> | update <id> <payload>"
             exit 2 ;;
     esac
 elif [ "$MODE" = "rename" ]; then
@@ -670,6 +833,12 @@ if [ -z "$ALIAS" ]; then
     no_alias_help
     exit 1
 fi
+# A machine behind a jump host takes two handshakes, one inside the other.
+CONNECT_S=6
+if grep -qs '^  ProxyJump ' "$HOME/.ssh/tendril.d/${ALIAS#*@}.conf"; then
+    CONNECT_S=20
+    SESSION_CM_OPTS="$CM_OPTS -o ConnectionAttempts=1 -o ConnectTimeout=20"
+fi
 _t_log args-validated
 
 # resolve/focus/link print a result and exit: one plain SSH round trip.
@@ -683,10 +852,10 @@ case "$MODE" in
         _t_log transport-chosen-ssh
         _t_log ssh-exec
         exec ssh $SESSION_CM_OPTS "$ALIAS" "$REMOTE_CMD" ;;
-    snapshot | schedule | capacity | health | herdr | rename | link-manifest)
+    snapshot | schedule | capacity | usage | health | herdr | rename | link-manifest)
         _t_log transport-chosen-ssh
         _t_log ssh-exec
-        exec ssh -o BatchMode=yes -o ConnectTimeout=6 $BATCH_CM_OPTS \
+        exec ssh -o BatchMode=yes -o ConnectTimeout=$CONNECT_S $BATCH_CM_OPTS \
             "$ALIAS" "$REMOTE_CMD" ;;
 esac
 
@@ -720,6 +889,26 @@ key_auth_guidance() {
     echo "[tendril] attempting interactive SSH anyway..."
 }
 
+# Bounded entry-failure pause inside MOSH_CMD: default 45 s; an explicit
+# TENDRIL_ENTRY_PAUSE_S is accepted only as an integer 1..120 (tests).
+_entry_pause=45
+case "${TENDRIL_ENTRY_PAUSE_S:-}" in
+    "" | *[!0-9]*) ;;
+    *)
+        if [ "${#TENDRIL_ENTRY_PAUSE_S}" -le 3 ] \
+           && [ "$TENDRIL_ENTRY_PAUSE_S" -ge 1 ] \
+           && [ "$TENDRIL_ENTRY_PAUSE_S" -le 120 ]; then
+            _entry_pause=$TENDRIL_ENTRY_PAUSE_S
+        fi ;;
+esac
+
+# mosh speaks UDP straight to the machine: behind a jump host there is no such
+# way, and it would only sit there. ssh knows the way, so ssh carries it.
+if [ -z "$FORCE_SSH" ] && command -v mosh >/dev/null 2>&1 \
+        && cat "$HOME/.ssh/config" "$HOME"/.ssh/tendril.d/*.conf 2>/dev/null | grep -qi '^[[:space:]]*proxy' \
+        && ssh -G "$ALIAS" 2>/dev/null | grep -i '^proxy\(jump\|command\) ' | grep -qvi ' none$'; then
+    FORCE_SSH=1
+fi
 if [ -z "$FORCE_SSH" ] && command -v mosh >/dev/null 2>&1; then
     # mosh-client does NOT propagate the remote exit status (verified on
     # mosh 1.4.0: `mosh <host> -- sh -c 'exit 42'` still exits 0), so the
@@ -732,7 +921,27 @@ if [ -z "$FORCE_SSH" ] && command -v mosh >/dev/null 2>&1; then
     _t_log transport-chosen-mosh
     _t_log mosh-exec
     NONCE=$(link_nonce)
+    ENTRY_NONCE=""
+    if [ "$MODE" = "enter" ]; then
+        ENTRY_NONCE=$(entry_nonce)
+        if [ -z "$NONCE" ] || [ -z "$ENTRY_NONCE" ]; then
+            echo "[tendril] session entry failed (exit $ENTRY_OUTCOME_UNAVAILABLE) - could not create the entry outcome nonce." >&2
+            exit "$ENTRY_OUTCOME_UNAVAILABLE"
+        fi
+    fi
     MOSH_CMD="exec $REMOTE_CMD"
+    # v0.3.3 EAGLE D2 + C+B: mosh-client exits 0 whatever the remote did,
+    # then restores the screen — a failed `enter` (Herdr unreachable, unknown
+    # token) used to vanish into a fresh shell prompt that looked exactly
+    # like "Termux opened at its previous terminal". The remote shell now
+    # writes the entry exit status for EVERY attempt to a private atomic
+    # record keyed by the per-launch >=128-bit ENTRY_NONCE (swept after the
+    # TTL), stops INSIDE the session on failure with one explicit line until
+    # Enter, then exits; the phone consumes the record via the existing
+    # post-mosh nonce ssh and propagates the failure status.
+    if [ "$MODE" = "enter" ]; then
+        MOSH_CMD="$REMOTE_CMD; _er=\$?; _en=$ENTRY_NONCE; _d=\"\$HOME/.local/state/tendril/entry-outcome\"; (umask 077; mkdir -p \"\$_d\" 2>/dev/null; chmod 0700 \"\$_d\" 2>/dev/null; find \"\$_d\" -maxdepth 1 -type f -mmin +10 -exec rm -f {} + 2>/dev/null; _tmp=\"\$_d/.\$_en.tmp.\$\$\"; printf 'outcome_v=1\\nentry_rc=%s\\n' \"\$_er\" > \"\$_tmp\" 2>/dev/null && chmod 0600 \"\$_tmp\" 2>/dev/null && mv -f \"\$_tmp\" \"\$_d/\$_en\" 2>/dev/null; rm -f \"\$_tmp\" 2>/dev/null); case \$_er in 0|$LINK_OPEN_STATUS) ;; *) printf '\\n[tendril] session entry failed (exit %s) - see the message above.\\n[tendril] press Enter to close.\\n' \"\$_er\" >&2; if command -v timeout >/dev/null 2>&1; then timeout $_entry_pause sh -c 'read _er_wait' 2>/dev/null; else read -t $_entry_pause _er_wait; fi ;; esac; exit \$_er"
+    fi
     [ -n "$NONCE" ] && MOSH_CMD="export TENDRIL_LINK_NONCE=$NONCE; $MOSH_CMD"
     # Touch scrolling: Termux only tracks mouse modes 1000/1002 and Mosh
     # forwards just Herdr's 1003, so swipes became arrow keys. Tell the
@@ -747,7 +956,71 @@ if [ -z "$FORCE_SSH" ] && command -v mosh >/dev/null 2>&1; then
         # nonce — consume it with one quick BatchMode ssh and open the app
         # when it was there. No nonce, no request, no consume.
         _t_log mosh-done
-        if [ -n "$NONCE" ]; then
+        if [ "$MODE" = "enter" ] && [ -n "$ENTRY_NONCE" ]; then
+            _t_log link-consume
+            # v0.2.4: this runs AFTER the dashboard quit, before the prompt
+            # returns - it must never hold the user. It used to ride the
+            # shared control master (ControlPersist): after a network
+            # change the master's TCP is dead while mosh roamed on, a
+            # multiplexed request waits on it (ConnectTimeout does not
+            # apply), and without -n it swallowed the keys typed meanwhile
+            # - Q "did nothing". Now: its own fresh connection, no stdin,
+            # 3 s to connect and a hard 4 s ceiling where `timeout` exists.
+            _lc_timeout=""
+            command -v timeout >/dev/null 2>&1 && _lc_timeout="timeout 4"
+            # shellcheck disable=SC2086  # _lc_timeout: empty or two words
+            _resp=$($_lc_timeout ssh -n -o BatchMode=yes -o ConnectTimeout=3 \
+                -o ConnectionAttempts=1 -o ControlMaster=no -o ControlPath=none \
+                "$ALIAS" "$REMOTE_BIN --link-open-request $NONCE $ENTRY_NONCE" \
+                2>/dev/null)
+            _crc=$?
+            if [ "$_crc" -ne 0 ]; then
+                _t_log link-consume-failed
+                echo "[tendril] session entry failed (exit 255) - could not verify the entry outcome." >&2
+                exit 255
+            fi
+            _open_req=0
+            printf '%s\n' "$_resp" | grep -q '^open$' && _open_req=1
+            _ov=$(printf '%s\n' "$_resp" | sed -n 's/^outcome_v=//p' | head -n 1)
+            _erc=$(printf '%s\n' "$_resp" | sed -n 's/^entry_rc=//p' | head -n 1)
+            if [ -z "$_ov" ]; then
+                # old host (no outcome_v): legacy path unchanged — not a
+                # success claim; Android's Unconfirmed/EndedLate covers it.
+                if [ "$_open_req" = 1 ]; then
+                    _t_log link-open
+                    open_link_app
+                    _t_log link-open-done "$?"
+                else
+                    _t_log link-none
+                fi
+                leave_interactive 0
+            fi
+            if [ "$_ov" != "1" ]; then
+                echo "[tendril] session entry failed (exit $ENTRY_OUTCOME_UNAVAILABLE) - the entry outcome was unavailable." >&2
+                exit "$ENTRY_OUTCOME_UNAVAILABLE"
+            fi
+            case "$_erc" in
+                0 | "$LINK_OPEN_STATUS")
+                    if [ "$_open_req" = 1 ]; then
+                        _t_log link-open
+                        open_link_app
+                        _t_log link-open-done "$?"
+                    else
+                        _t_log link-none
+                    fi
+                    leave_interactive 0 ;;
+                "" | absent | 0* | *[!0-9]*)
+                    echo "[tendril] session entry failed (exit $ENTRY_OUTCOME_UNAVAILABLE) - the entry outcome was unavailable." >&2
+                    exit "$ENTRY_OUTCOME_UNAVAILABLE" ;;
+                *)
+                    if [ "${#_erc}" -gt 3 ] || [ "$_erc" -gt 255 ]; then
+                        echo "[tendril] session entry failed (exit $ENTRY_OUTCOME_UNAVAILABLE) - the entry outcome was unavailable." >&2
+                        exit "$ENTRY_OUTCOME_UNAVAILABLE"
+                    fi
+                    echo "[tendril] session entry failed (exit $_erc) - see the message above." >&2
+                    exit "$_erc" ;;
+            esac
+        elif [ -n "$NONCE" ]; then
             _t_log link-consume
             # v0.2.4: this runs AFTER the dashboard quit, before the prompt
             # returns - it must never hold the user. It used to ride the
@@ -797,6 +1070,14 @@ if [ "$_rc" -eq 255 ] && [ "$_PROBED" -eq 0 ]; then
         key_auth_guidance
         exec ssh -t $SESSION_CM_OPTS "$ALIAS" "$REMOTE_CMD"
     fi
+fi
+# v0.3.3 EAGLE D2: a FAILED entry keeps its exit status — no login-shell
+# handoff, so the session ends "[Process completed (code N)]" with the
+# error above it and Termux reports N to TENDRIL Link (its entry result
+# channel turns it into an explicit SESSION ENTRY FAILED incident).
+if [ "$MODE" = "enter" ] && [ "$_rc" -ne 0 ] && [ "$_rc" -ne "$LINK_OPEN_STATUS" ]; then
+    echo "[tendril] session entry failed (exit $_rc) - see the message above." >&2
+    exit "$_rc"
 fi
 finish_interactive "$_rc"
 

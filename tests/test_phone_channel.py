@@ -1669,6 +1669,34 @@ class SetupScriptRun(PhoneEnv):
         self.assertEqual(len(self.log_lines(self.reload_log)),
                          reloads_after_run1)
 
+    # ---- v0.3.3: Samsung's keyboard keeps letters to itself (termux-app#686)
+    def test_a_samsung_phone_gets_termux_own_keyboard_switch_once(self):
+        line = "enforce-char-based-input = true"
+        for mode in ("setup", "upgrade"):
+            with self.subTest(mode=mode):
+                self.host_ready()
+                self.stub("getprop", '#!/bin/sh\n[ "$1" = ro.product.manufacturer ] && echo samsung\n')
+                props = self._seed_props("use-black-ui = true")     # no line end: ours must not join it
+                p = self.run_generated(mode, stdin="", TENDRIL_FAKE_VC="42")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                with open(props) as f:
+                    once = f.read()
+                self.assertEqual(once.splitlines()[:2], ["use-black-ui = true", line])
+                self.assertGreaterEqual(len(self.log_lines(self.reload_log)), 1)
+                self.assertEqual(self.run_generated(mode, stdin="", TENDRIL_FAKE_VC="42").returncode, 0)
+                with open(props) as f:
+                    self.assertEqual(f.read(), once)
+
+    def test_a_users_own_choice_and_other_phones_are_left_alone(self):
+        for maker, seed in (("samsung", "enforce-char-based-input=false\n"), ("Google", "use-black-ui = true\n")):
+            with self.subTest(maker=maker):
+                self.host_ready()
+                self.stub("getprop", "#!/bin/sh\necho %s\n" % maker)
+                props = self._seed_props(seed)
+                self.assertEqual(self.run_generated("upgrade", stdin="", TENDRIL_FAKE_VC="42").returncode, 0)
+                with open(props) as f:
+                    self.assertEqual(f.read(), seed)
+
     # ---- v0.2.3: both published TENDRIL defaults migrate to the v3 row
 
     OLD_DEFAULT = ("extra-keys = [['ESC','/',{key: '-', popup: '|'},"

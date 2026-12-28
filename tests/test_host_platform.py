@@ -745,6 +745,48 @@ class ManagedPathBlock(HomePatched):
         self.assertEqual(os.readlink(rc), target)
         self.assertIn(th.BEGIN, open(target).read())
 
+    # What Debian and Ubuntu ship: nothing below the guard is ever read by
+    # `ssh host command`.
+    GUARDED = ("# ~/.bashrc: executed by bash(1) for non-login shells.\n"
+               "case $- in\n    *i*) ;;\n      *) return;;\nesac\n"
+               "alias ll='ls -l'\n")
+
+    def _stock_server(self, bashrc):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        os.makedirs(os.path.join(d, ".local", "bin"))
+        tool = os.path.join(d, ".local", "bin", "remote-agents")
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(tool, 0o755)
+        with open(os.path.join(d, ".bashrc"), "w") as f:
+            f.write(bashrc)
+        return d
+
+    def test_moving_the_block_never_joins_two_user_lines(self):
+        text = "alias a=1\n" + th.BLOCK + "alias b=2\n"
+        self.assertEqual(th.strip_block(text), "alias a=1\nalias b=2\n")
+        self.assertEqual(th.with_block(text, leading=True),
+                         th.BLOCK + "\nalias a=1\nalias b=2\n")
+        self.assertEqual(th.strip_block("alias a=1\n" + th.BLOCK), "alias a=1\n")
+
+    @unittest.skipUnless(os.path.exists("/bin/bash"), "bash is not installed")
+    def test_stock_ubuntu_bashrc_answers_a_noninteractive_ssh_command(self):
+        for start in (self.GUARDED, th.with_block(self.GUARDED)):   # fresh, and as older installs left it
+            d = self._stock_server(start)
+            rc = os.path.join(d, ".bashrc")
+            with mock.patch.dict(os.environ, {"HOME": d, "SHELL": "/bin/bash"}):
+                self.assertIn("ssh", th.remote_path_missing())       # the defect
+                self.assertTrue(th.edit_rc(rc, out=io.StringIO()))
+                self.assertNotIn("ssh", th.remote_path_missing())
+                self.assertFalse(th.edit_rc(rc, out=io.StringIO()))  # settled
+                with open(rc) as f:
+                    body = f.read()
+                self.assertEqual(body.count(th.BEGIN), 1)
+                self.assertTrue(th.edit_rc(rc, remove=True, out=io.StringIO()))
+            with open(rc) as f:
+                self.assertEqual(f.read(), self.GUARDED)             # byte for byte
+
     def test_edit_rc_apply_twice_changes_nothing_the_second_time(self):
         rc = os.path.join(self.home, ".profile")
         with open(rc, "w") as f:

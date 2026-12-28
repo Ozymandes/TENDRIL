@@ -2,9 +2,13 @@
 
 ## Network
 
-- All traffic rides the tailnet (WireGuard). Nothing is exposed to the LAN
-  or the internet: no port forwarding, no public listeners.
-- Mosh uses UDP 60000-61000 but only ever on the `tailscale0` interface.
+- TENDRIL listens on nothing. A phone comes in through your SSH server, the way you
+  let it: over Tailscale (recommended: nothing is then exposed to the LAN or the
+  internet), on a private network, or through a jump host.
+- Mosh, where it is installed and there is a direct way, uses UDP 60000-61000.
+  Allow it on the `tailscale0` interface only. Through a jump host there is no Mosh.
+- Outgoing: ntfy for notifications and pairing, GitHub for updates, and a
+  provider's usage endpoint only after you switch that source on.
 
 ## Host access
 
@@ -91,10 +95,21 @@ configure (ntfy.sh or your own).
 
 ### Pairing codes are secrets
 
-`tendril --pair` prints a `TENDRIL2:` code carrying the host id, SSH target
-and user — and, when notifications are configured, the ntfy server, topic
-and a **read-only** subscribe token. It never carries SSH keys. Treat the
-code (and its QR) like the topic itself: don't paste it anywhere public.
+`tendril pair` prints a `TENDRIL3:` code: host name, SSH target and user, the
+computer's public identity key, the private notification topic, and a one-time
+enrollment secret. Whoever holds it within ten minutes can add **one** SSH key to
+this account, so show it like a password. It is spent by the first phone, and
+withdrawn when the window that shows it is closed.
+
+`tendril pair <ssh-name>` adds the way to a machine behind a jump host: its address
+as the jump host sees it, the jump host's address and account, and the jump host's
+public key. Both keys come from this computer's `known_hosts`; a machine this
+computer has never verified is refused. No private key is read, copied or printed,
+agent forwarding stays off, and the far machine is asked with one fixed command.
+
+The phone compares both keys with what really answers, the jump host first, before
+it sends anything. It cannot get past a jump host that does not know it: TENDRIL
+Link then shows the phone's public key for whoever runs that host.
 
 ## Updates
 
