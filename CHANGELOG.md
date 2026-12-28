@@ -65,8 +65,8 @@ and 0.3.2 lines were internal and are part of this one.
 
 **TENDRIL Link**
 
-- Nocturne, a new interface throughout: Home as a twelve-hour dial, Live and
-  Topology for dozens of sessions, Dossier, Schedule, Capacity, Consumption,
+- Nocturne, a new interface throughout: Home as the Living Circuit, your
+  computer in the middle and its sessions wired to it, Live and Topology for dozens of sessions, Dossier, Schedule, Capacity, Consumption,
   pairing, Settings and Diagnostics.
 - A question takes you to the question: tapping the notification of a session that
   needs an answer enters that exact pane. Everything else opens its own page.
@@ -77,6 +77,8 @@ and 0.3.2 lines were internal and are part of this one.
   only later, and a chart says from when its record exists.
 - Home shows an update your own host offers, once per version, and only one this
   phone can take.
+- Every session is in Home's count, whatever its state; three sessions have a composition
+  of their own; engraved steel that answers a touch, and stands still otherwise.
 - Home fits one screen, dock included, from 360 x 780 dp up. The dock's ring says how
   much of the plan is left; the selected session and its Dossier key are one inset.
 - A model in a provider's list opens its own page, over the period it was listed in.
