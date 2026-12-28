@@ -221,10 +221,11 @@ def install_fake_herdr(tmp=None):
         link = os.path.join(bindir, tool)
         if os.path.lexists(link):
             continue
-        try:
-            os.symlink("/usr/bin/" + tool, link)
-        except OSError:
-            pass                # a missing tool fails loudly when execed
+        # macOS keeps sh, cat, ps and their like in /bin
+        for place in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            if os.path.exists(os.path.join(place, tool)):
+                os.symlink(os.path.join(place, tool), link)
+                break           # a missing tool fails loudly when execed
     _FAKE_DIR = bindir
     _FAKE_HERDR = fake
     _FAKE_REMOVED_ENV = scrub_herdr_env()

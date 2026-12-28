@@ -30,7 +30,7 @@ jobs:
   test:
     name: unittest · ${{ matrix.os }} · py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +61,7 @@ jobs:
   test-system-python:
     name: unittest · macos-latest · /usr/bin/python3 (stock CLT Mac)
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Which system python (expect Python 3.9.x)

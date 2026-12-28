@@ -126,7 +126,7 @@ def _is_safe_location(a0):
         rp = os.path.realpath(a0)
     except (OSError, ValueError, TypeError):
         return False
-    tmp = tempfile.gettempdir()
+    tmp = os.path.realpath(tempfile.gettempdir())   # macOS: /var is /private/var
     if rp == tmp or rp.startswith(tmp + os.sep):
         return True
     try:

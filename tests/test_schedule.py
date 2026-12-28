@@ -31,6 +31,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -822,10 +823,17 @@ class SectionTests(Base):
 
     def test_section_fresh_host_with_timer(self):
         self.with_timer()
-        section, cap = ts.snapshot_section(home=self.home)
+        # whether systemd runs the machine is the fixture's to say, not the
+        # machine's the tests run on
+        with mock.patch.object(ts, "SYSTEMD_BOOTED", self.home):
+            section, cap = ts.snapshot_section(home=self.home)
         self.assertEqual(cap, "schedule")
         self.assertTrue(section["available"])
         self.assertEqual(section["tasks"], [])
+        with mock.patch.object(ts, "SYSTEMD_BOOTED",
+                               os.path.join(self.home, "absent")):
+            section, _ = ts.snapshot_section(home=self.home)
+        self.assertFalse(section["available"], "a unit file alone keeps nothing")
 
     def test_section_unavailable_without_timer(self):
         section, cap = ts.snapshot_section(home=self.home)

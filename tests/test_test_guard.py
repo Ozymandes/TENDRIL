@@ -45,6 +45,13 @@ def _read_or_empty(path):
         return f.read()
 
 
+def _written(home):
+    """What a refused run left in HOME. The Python of macOS makes an empty
+    ~/Library/Caches by itself before any of our code runs."""
+    return [n for n in os.listdir(home)
+            if not (sys.platform == "darwin" and n == "Library")]
+
+
 class RawEntrypointGuardTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp(prefix="tendril-guard-test-")
@@ -144,7 +151,7 @@ class RawEntrypointGuardTests(unittest.TestCase):
             with self.subTest(label=label):
                 proc = _run_python(args, home, cwd=cwd, timeout=30)
                 self._assert_refused(proc, fragment, label)
-                self.assertEqual(os.listdir(home), [],
+                self.assertEqual(_written(home), [],
                                  "%s wrote into isolated HOME" % label)
 
         self.assertEqual(hermetic.snapshot_tree(FIXTURES_DIR),
@@ -301,7 +308,7 @@ class RawEntrypointGuardTests(unittest.TestCase):
                              "inherited env -m unittest")
         self.assertIn("bound to pid", proc.stderr)
         self.assertIn("inherited or foreign authorization refused", proc.stderr)
-        self.assertEqual(os.listdir(raw_home), [])
+        self.assertEqual(_written(raw_home), [])
 
         # Also malformed/truncated env value fails closed.
         with mock.patch.dict(os.environ, {hermetic.SUITE_ARM_ENV: "1"},
@@ -322,7 +329,7 @@ class RawEntrypointGuardTests(unittest.TestCase):
         self._assert_refused(refused,
                              "python3 -m unittest from repository root",
                              "recovery raw refusal")
-        self.assertEqual(os.listdir(refusal_home), [])
+        self.assertEqual(_written(refusal_home), [])
         # Parent arming is untouched by a refused child.
         self.assertTrue(hermetic.suite_is_armed())
         with open(marker_before, encoding="utf-8") as f:
@@ -352,7 +359,7 @@ class RawEntrypointGuardTests(unittest.TestCase):
                            cwd=REPO, timeout=30)
         self._assert_refused(proc, "direct test-module execution",
                              "security direct refusal")
-        self.assertEqual(os.listdir(home), [])
+        self.assertEqual(_written(home), [])
         self.assertEqual(hermetic.snapshot_tree(FIXTURES_DIR),
                          fixtures_before)
         self.assertEqual(_read_or_empty(fake_log), fake_log_before)
