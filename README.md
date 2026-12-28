@@ -1,643 +1,296 @@
 <p align="center">
-  <img src="docs/assets/readme/tendril-logo-transparent.png"
-       alt="TENDRIL — The Edge Is Yours"
-       width="640">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/hero-mobile.webp">
+    <img src="docs/assets/readme/nocturne/hero.webp" alt="TENDRIL. Leave the desk. Keep the controls. Your agents. Your machines. Wherever you are. TENDRIL Link on a phone: a computer in the middle, its sessions wired to it." width="100%">
+  </picture>
 </p>
-
-# TENDRIL
-
-**A handheld control plane for persistent AI agents.**
 
 <p align="center">
-  <a href="https://github.com/Ozymandes/TENDRIL/releases/tag/v0.2.6"><img alt="Version v0.2.6" src="https://img.shields.io/badge/version-v0.2.6-CBFD75?style=flat-square&labelColor=111111"></a>
-  <a href="https://github.com/Ozymandes/TENDRIL/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Ozymandes/TENDRIL/ci.yml?branch=main&style=flat-square&label=tests&labelColor=111111"></a>
-  <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-CBFD75?style=flat-square&labelColor=111111"></a>
-  <a href="#compatibility-v026"><img alt="Host: Linux" src="https://img.shields.io/badge/host-Linux-6FD3DE?style=flat-square&labelColor=111111&logo=linux&logoColor=white"></a>
-  <a href="docs/ANDROID.md"><img alt="Phone: Android + Termux" src="https://img.shields.io/badge/phone-Android%20%C2%B7%20Termux-6FD3DE?style=flat-square&labelColor=111111&logo=android&logoColor=white"></a>
-  <a href="https://herdr.dev"><img alt="Herdr 0.9.3+" src="https://img.shields.io/badge/runtime-Herdr%200.9.3%2B-F0B54A?style=flat-square&labelColor=111111"></a>
+  <a href="https://github.com/Ozymandes/TENDRIL/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ozymandes/TENDRIL?style=flat-square&label=release&labelColor=0B0F11&color=CBFD75"></a>
+  <a href="https://github.com/Ozymandes/TENDRIL/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/Ozymandes/TENDRIL/ci.yml?branch=main&style=flat-square&label=tests&labelColor=0B0F11"></a>
+  <a href="https://herdr.dev"><img alt="Runtime: Herdr 0.9.3+" src="https://img.shields.io/badge/runtime-Herdr%200.9.3%2B-6FD3DE?style=flat-square&labelColor=0B0F11"></a>
+  <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-CBFD75?style=flat-square&labelColor=0B0F11"></a>
 </p>
-
-We’re entering a slightly strange new kind of computing.
-
-Your machine can now keep working after you walk away from it. Agents stay alive. Sessions persist. Subagents branch off. Providers reset. Tasks finish, block, recover and continue while you’re somewhere else entirely.
-
-That changes what “remote access” should mean.
-
-I didn’t want another remote desktop. I didn’t want a miniature chat client pretending to be my terminal. And I definitely didn’t want another platform trying to replace the tools I already liked.
-
-I wanted something much simpler:
-
-**a beautiful little instrument in my pocket that understands what my agent machine is doing.**
-
-TENDRIL is that instrument.
-
-It sits on top of the stack I already wanted to use — Herdr, SSH, Mosh, Tailscale, Termux and the terminal itself — and turns them into one coherent handheld operating surface.
-
-Your workstation stays plugged in, connected and doing the heavy lifting.
-
-You don’t have to.
-
-Take your phone to a meeting. Leave the laptop at home. Get on a train. Walk into a café with nothing but cellular data. Your agents are still working on the machine you trust, and TENDRIL gives you the context to understand what’s happening without hauling the machine around with you.
-
-> **Leave the laptop. Keep the machine.**
-
----
-
-## The real session, wherever you are
-
-TENDRIL doesn’t recreate your terminal on the phone.
-
-It doesn’t mirror a simplified version of your agent state either.
-
-It takes you back to the real thing.
-
-A notification, the LIVE view or a session card can resolve all the way down to the exact Herdr workspace, tab and pane that produced it. Tap once and TENDRIL hands you back to the actual persistent session over Mosh.
-
-No reconstructed conversation.
-
-No competing mobile copy.
-
-No fake state.
-
-Just the same computation, still alive on the host.
 
 <p align="center">
-  <img src="docs/assets/readme/board-05-exact-session-entry.png"
-       alt="The TENDRIL selector opening the exact Herdr session from the control plane"
-       width="100%">
+  <a href="#get-started">Get started</a> ·
+  <a href="#what-you-see">What you see</a> ·
+  <a href="#more-than-one-machine">More than one machine</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#security">Security</a> ·
+  <a href="docs/V0.3.3.md">v0.3.3</a>
 </p>
 
 ---
 
-## The session doesn’t move. You do.
+Agents keep working after you walk away. Sessions persist, subagents branch off, providers reset. Something finishes. Something gets stuck and waits for you.
 
-Start an agent at your desk.
+TENDRIL watches that for you. It runs beside [Herdr](https://herdr.dev) on the computers you own, and shows on your phone which session is working, which one needs you, what comes next and how much provider quota is left. When something needs a person, one touch opens **the real terminal session**, the exact pane, through Termux and SSH.
 
-Check it twenty minutes later from your phone.
+It is not a chat client, a remote desktop or a cloud service. Nothing is copied to the phone and played back. Same host, same Herdr, same session, same state.
 
-Answer it from the back of a cab.
+> **Two versions, plainly.** This page shows **v0.3.3**, code name Nocturne: a release candidate that is not published yet. The commands under [Get started](#get-started) install **v0.2.6**, the current release, which has the earlier interface. Whatever needs v0.3.3 is marked. [What v0.3.3 brings, and what it was tested on](docs/V0.3.3.md).
 
-Come home, open the laptop and carry on from exactly where you left off.
-
-Nothing moved.
-
-Nothing synced between two copies.
-
-Nothing had to be rebuilt.
-
-Your laptop and your phone are simply two entry points into the same persistent Herdr session.
-
-**Same host. Same Herdr. Same session. Same state.**
-
-That distinction is the whole product.
+## What you see
 
 <p align="center">
-  <img src="docs/assets/readme/board-06-same-session-anywhere.png"
-       alt="The same Herdr session open on a phone and on a laptop"
-       width="100%">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/see-mobile.webp">
+    <img src="docs/assets/readme/nocturne/see.webp" alt="Home, Live, Topology and a session's Dossier in TENDRIL Link" width="100%">
+  </picture>
 </p>
 
----
+**Home: the Living Circuit.** Your computer stands in the middle with its sessions wired to it, each with a mark, a word for its state and a time. The one you pick lights up and is named below. Under it: the way into the terminal, the next scheduled run, and a gauge of the quota left for the model you are working with.
 
-## One machine. Four questions.
+**Live: every session on the machine.** Grouped by workspace, filtered by state, from one session to dozens. Topology shows the same sessions as a tree, with the subagents under their parents.
 
-TENDRIL Link is deliberately small.
+**Dossier: one session, read without entering it.** Its model, host, workspace and exact pane first, then its context window, its subagents, tokens as the host recorded them and the last events. What a host does not report is called unreported. It is never drawn as zero.
 
-It isn’t trying to become a new operating system for AI, a file manager, a cloud agent platform, an IDE and a chat client at the same time.
-
-It answers four questions well.
-
-**HOME — What matters right now?**
-
-What’s alive, what needs you, what just finished, whether the system is healthy, and the one thing actually worth paying attention to.
-
-**LIVE — What is happening right now?**
-
-Every active Herdr session, agent and subagent, with truthful working, idle, failed, completed and needs-input states.
-
-**CAPACITY — How much computation do I have left?**
-
-Provider windows, reset times, pressure, token usage and reported spend across Claude, OpenAI/Codex and Z.AI.
-
-**SCHEDULE — What should happen next?**
-
-Work that can begin at a particular time, at a provider reset, or the moment useful capacity comes back.
-
-That’s the control plane.
-
-Everything else stays where it belongs.
+**Notifications: a question takes you to the question.** When a session needs an answer, tapping its notification opens that exact pane in Termux. Everything else opens its own page in the app. A locked screen shows that something happened, never whose session or what it asked.
 
 <p align="center">
-  <img src="docs/assets/readme/board-01-control-plane.png"
-       alt="TENDRIL Link: HOME, LIVE and CAPACITY on a real phone"
-       width="100%">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/decide-mobile.webp">
+    <img src="docs/assets/readme/nocturne/decide.webp" alt="Schedule, the task editor, Capacity and Consumption in TENDRIL Link" width="100%">
+  </picture>
 </p>
 
----
+**Schedule: what should happen next.** Send a prompt to a new or an existing session at a time, on a repeat, when a provider's window resets, or when a session is free. The task lives on the host. Your phone can be off. Afterwards the history says what truly ran, what was skipped and why.
 
-# Why TENDRIL exists
+**Capacity and Consumption: how much is left, and where it went.** Provider windows and reset times, then tokens over 24 hours, 7 days or 30 days, by provider, model, host and session. A chart says which record it reads and from when on that record exists.
 
-Remote access wasn’t the problem.
+### The whole instrument
 
-We already have excellent tools for that.
+<details>
+<summary><b>Home, from calm to crowded</b></summary>
 
-SSH gives you a shell. Mosh makes that shell survive dreadful mobile connections. Tailscale makes your machines reachable without turning networking into a weekend project. RustDesk gives you the desktop when you genuinely need a desktop.
-
-And Herdr already gets the most important architectural decision right:
-
-**the agents and their sessions live on your machine.**
-
-TENDRIL is built around that idea, not against it.
-
-Its philosophy is closer to UNIX than to the modern instinct to absorb everything into one enormous platform: keep the primitives small, let good tools keep doing what they’re good at, compose them cleanly, and avoid inventing a second source of truth unless you absolutely have to.
-
-The problem starts one layer above remote access.
-
-Once you’re running several agents across workspaces, providers and subagents, “Can I SSH into the machine?” becomes the least interesting question.
-
-Of course you can.
-
-The useful questions are different.
-
-Which session is actually working?
-
-Which one is waiting for me?
-
-What finished while I was away?
-
-Where did that notification come from?
-
-Which provider is about to run out of room?
-
-When does capacity return?
-
-Did Herdr crash, or did I deliberately stop it?
-
-Can I schedule something now and trust the host to run it later?
-
-And when something really does need me, can I get into the exact pane that produced it without hunting around?
-
-That’s the layer TENDRIL owns.
-
-It watches the machine without pretending to become the machine. It keeps durable state beside the work. It understands just enough about Herdr, sessions, providers, scheduling and recovery to tell you what matters, then gets out of your way when you want the terminal itself.
-
-That narrowness is intentional.
-
-TENDRIL is built for AI-native engineers who already like working this way: persistent agents, terminals, machines they control themselves, Herdr, SSH, Mosh and small composable tools.
-
-If that already sounds like your setup, TENDRIL shouldn’t feel like learning a new platform.
-
-It should feel like your existing machine suddenly grew a very good handheld instrument.
-
-That was the product I wanted for myself.
-
-Not a general-purpose remote access app.
-
-Not “AI from your phone.”
-
-A purpose-built instrument for this weird new reality where the computer keeps thinking after you close the lid and walk away.
+Working, asked for, with twenty sessions, and with a host that stopped answering.
 
 <p align="center">
-  <img src="docs/assets/readme/board-02-sessions-scheduling.png"
-       alt="Sessions, scheduling and live agent detail in TENDRIL Link"
-       width="100%">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-home-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-home.webp" alt="Home while two sessions work, when one needs an answer, with twenty sessions, and when the host is silent" width="100%">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary><b>Dozens of sessions, and their subagents</b></summary>
+
+A subagent hangs on the session that started it, with its own state, model and tokens.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-sessions-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-sessions.webp" alt="Live with twenty sessions, a session with six subagents, its topology, and one subagent" width="100%">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary><b>What ran, and what did not</b></summary>
+
+The host writes down every run, every refusal and every occurrence it had to skip, with the reason. Hours are your phone's.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-history-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-history.webp" alt="A running task, the execution history, skipped occurrences and the runs of a repeating task" width="100%">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary><b>Where the tokens went</b></summary>
+
+Recorded, never estimated. Days before the first record stay empty.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-tokens-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-tokens.webp" alt="Consumption over a day, a week and a month, and a provider at its limit" width="100%">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary><b>Two machines, one of them silent</b></summary>
+
+Only one computer is ever the subject. When it falls silent, the last picture stays and says how old it is.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-hosts-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-hosts.webp" alt="The list of hosts, the second host, a host that stopped answering, and its return" width="100%">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary><b>When pairing is refused</b></summary>
+
+Four reasons, four different sentences.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-refused-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-refused.webp" alt="A machine with another key, a jump host asking for the phone's key, an expired code and a changed identity" width="100%">
+  </picture>
+</p>
+</details>
+
+<details>
+<summary><b>Settings, diagnostics, updates</b></summary>
+
+What each part says about itself.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/gallery-around-mobile.webp">
+    <img src="docs/assets/readme/nocturne/gallery-around.webp" alt="Settings, Diagnostics, the update page and the key to the marks" width="100%">
+  </picture>
+</p>
+</details>
+
+## More than one machine
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/pair-mobile.webp">
+    <img src="docs/assets/readme/nocturne/pair.webp" alt="Adding a machine: find, verify, connect, ready" width="100%">
+  </picture>
 </p>
 
----
+One phone, up to eight computers. Each keeps its own sessions, schedule, notifications and identity key. Two servers that both call themselves `ubuntu` stay two servers.
 
-# Sessions and scheduling
-
-TENDRIL isn’t a chat UI with a terminal buried somewhere behind it.
-
-The terminal is still the real thing.
-
-TENDRIL gives you the operational context around it.
-
-You can schedule work for later, send it into a new or existing session, start it at a fixed time, wait for a provider reset, or let it begin when useful capacity returns.
-
-The task lives on the host.
-
-Your phone doesn’t have to stay awake. It doesn’t even have to stay online.
-
-If the host disappears while a task is running, TENDRIL marks it **interrupted** rather than quietly running it twice later.
-
-That principle runs through the whole system:
-
-**truth before convenience.**
-
-Open any session and TENDRIL shows you the parts that actually help you make a decision: state, model, harness, context usage, output, reported cost where available, and the subagents beneath it.
-
-Then tap **Open session**.
-
-TENDRIL focuses the exact Herdr workspace, tab and pane and attaches you over Mosh.
-
-The pattern is simple:
-
-**observe from a distance; enter only when you need to.**
-
----
-
-# What TENDRIL gives you
-
-### A live operational picture
-
-Every Herdr workspace, agent and subagent, with honest working, idle, failed, completed and needs-input states.
-
-### Exact session entry
-
-A notification or card doesn’t dump you somewhere vaguely near the right project. It resolves to the pane that produced it.
-
-### Work that can happen without you watching
-
-Schedule prompts for a specific time, a provider reset or the return of capacity. Durable host-side state means your phone doesn’t have to babysit anything.
-
-### Provider awareness
-
-Claude, OpenAI/Codex and Z.AI capacity, reset windows, pressure, token usage and reported spend where the provider exposes it.
-
-### Notifications that actually mean something
-
-Finished work, blocked agents, scheduled tasks and recovery events arrive through your private notification channel. Tap one and TENDRIL takes you back to its source.
-
-### Recovery without fiction
-
-An unreachable host isn’t the same thing as Herdr being down. A process you intentionally stopped isn’t a crash. TENDRIL keeps those distinctions intact instead of flattening them into one generic red warning.
-
-### A machine you can leave behind
-
-This may be the simplest feature, but it’s the one that motivated the entire project.
-
-Your workstation can stay plugged in, connected and running the agents.
-
-You can go somewhere else.
-
----
-
-# Built around good tools
-
-TENDRIL’s product philosophy is deliberately compositional.
-
-Herdr remains the runtime.
-
-SSH remains SSH.
-
-Mosh remains Mosh.
-
-Tailscale remains the network.
-
-Your terminal remains your terminal.
-
-The host remains authoritative.
-
-TENDRIL adds the missing operational layer between **having access to an agentic machine** and **understanding what that machine is doing**.
-
-That distinction is important because TENDRIL isn’t really competing with SSH, Mosh or RustDesk.
-
-Those tools solve different problems.
-
-A remote desktop gives you pixels.
-
-SSH gives you a shell.
-
-Mosh gives you a resilient shell.
-
-Herdr keeps the agent sessions alive.
-
-TENDRIL gives you **situational awareness of the entire agent system**, then the shortest possible path back into the real underlying tool when you need it.
-
-It doesn’t swallow the stack.
-
-It conducts it.
-
----
-
-## Three commands
-
-One of the goals of v0.2.1 was to make all of that machinery disappear for the person installing it.
-
-On the host:
+With **v0.3.3**, adding one takes a command and a code:
 
 ```sh
-tendril install
+tendril pair                 # on the machine itself, at its keyboard or over SSH
+tendril pair <ssh-name>      # on a computer that can already ssh to it, a jump host in between included
 ```
 
-On the phone:
+Scan the code or paste it. The phone names the machine, shows a mark drawn from its identity key, checks that key against whoever answers, and only then adds its own. A code works once, for ten minutes.
+
+For a server behind a jump host you are authorised to use, the second form reads the way there from your own SSH configuration and passes on both verified keys. The phone checks the jump host first, then the machine behind it. If the jump host has not met your phone yet, TENDRIL shows the phone's **public** key to hand to whoever runs it.
+
+## Get started
+
+**You need** a Linux computer with [Herdr](https://herdr.dev) 0.9.3 or newer, Python 3.9+ and an OpenSSH server, and an Android 8+ phone with [Termux from F-Droid](https://f-droid.org/packages/com.termux/). Tailscale is the easy way to make the two reachable. Mosh keeps a session alive on bad mobile connections. Both are optional.
+
+**1. On the computer**
 
 ```sh
-tendril install
+curl -fsSL https://raw.githubusercontent.com/Ozymandes/TENDRIL/main/setup.sh | sh
 ```
 
-Then on the host:
+**2. On the phone, in Termux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ozymandes/TENDRIL/main/phone/setup.sh | sh
+```
+
+**3. On the computer again**
 
 ```sh
 tendril --pair
 ```
 
-Scan the QR.
+Open TENDRIL Link and scan. Android asks once for notifications and once to let TENDRIL Link run commands through Termux.
 
-That’s the product.
+This installs v0.2.6. Both scripts end in the ordinary `tendril install`, which you can run again at any time to check or repair a machine. On a server, also run `sudo loginctl enable-linger $USER`, so that the scheduler keeps running after you log out.
 
-Underneath those three commands, TENDRIL handles host setup, its runtime services, private notification identity, one-shot SSH enrollment, host-key pinning, Termux integration, Link configuration and the signed update channel.
+More detail: [Android](docs/ANDROID.md) · [step-by-step guide](docs/TENDRIL-SETUP-GUIDE.md) · [macOS](docs/MACOS.md) · [iPhone and iPad with Blink](docs/IOS_BLINK.md)
 
-Those details still exist.
-
-You just shouldn’t have to perform them by hand.
-
-That’s an important part of the design philosophy too:
-
-complexity is allowed inside the machine. It shouldn’t leak into the ritual of using it.
-
-<sub>Android may ask for two permissions during first pairing: notifications, and permission for TENDRIL Link to run commands through Termux. Grant them and you’re done. On a server, also run `sudo loginctl enable-linger $USER` so the timers keep running after you log out.</sub>
-
-<sub>**First bootstrap** — a completely fresh machine cannot run `tendril install` before the `tendril` command exists. Run the tested bootstrap once (it installs `tendril`, then does exactly `tendril install`): host `curl -fsSL https://raw.githubusercontent.com/Ozymandes/TENDRIL/main/setup.sh | sh` · phone `curl -fsSL https://raw.githubusercontent.com/Ozymandes/TENDRIL/main/phone/setup.sh | sh`. Other paths: [Android guide](docs/ANDROID.md), [step-by-step setup guide](docs/TENDRIL-SETUP-GUIDE.md).</sub>
-
-## What v0.2.1 changed
-
-v0.2.1 is the release where TENDRIL stopped feeling like several clever pieces that happened to work together and started behaving like one product.
-
-Pairing became a one-shot trust flow with QR enrollment and host-key pinning.
-
-Notifications configure themselves.
-
-Android asks for notification and Termux command permissions when they’re actually needed instead of hiding setup requirements inside diagnostics.
-
-The phone installer became idempotent and learned how to repair its own state.
-
-TENDRIL Link became production-signed.
-
-The host became the phone’s update server.
-
-New builds appear as a small lime indicator on HOME, About explains what’s available, and the app can install the verified update in place without losing its pairing.
-
-The operating model improved too.
-
-HOME follows the active session instead of allowing provider pressure to dominate the story.
-
-Recently completed work has its own state.
-
-Capacity discovers providers dynamically, including OpenAI/Codex.
-
-Notifications return you to the exact session that produced them.
-
-Herdr finally scrolls naturally under your finger in Termux.
-
-And because terminal mouse tracking can swallow the usual keyboard gesture, TENDRIL even makes sure you have a reliable keyboard control waiting in the extra-keys row.
-
-A surprising amount of work went into making the final interaction feel simple.
-
-That’s usually how it goes.
-
-The details are in the [changelog](CHANGELOG.md) and the
-[release notes](https://github.com/Ozymandes/TENDRIL/releases/tag/v0.2.1).
-
-## The edge is yours
-
-TENDRIL started with a question I couldn’t stop thinking about:
-
-What should an engineer’s computer feel like once the work keeps going after the engineer walks away?
-
-Not in ten years.
-
-Now.
-
-We already have the models.
-
-We already have agents that can work for long stretches.
-
-We already have persistent runtimes like Herdr.
-
-What’s still being invented is the relationship between the engineer and all that ongoing computation.
-
-I don’t think the answer is to cram the entire workstation onto a smaller screen.
-
-I think the more interesting answer is to build better instruments.
-
-Small ones.
-
-Purposeful ones.
-
-Things that tell you exactly enough.
-
-Things that respect the tools underneath them instead of trying to replace them.
-
-Things that let the machine stay powerful and complicated while the interface in your hand stays calm.
-
-That’s what I want TENDRIL to become.
-
-v0.2.1 is still early, and there’s a lot more I want to explore — richer ways of understanding groups of agents, a much more expressive handheld interface, deeper operational views, and what a genuinely beautiful instrument for agentic engineering should feel like as this entire field keeps changing underneath us.
-
-But the principle is already clear.
-
-Don’t replace good tools. Compose them beautifully.
-
-Leave the workstation plugged in.
-
-Let the agents work.
-
-Put the phone in your pocket.
-
-The edge is yours.
-
----
-
-## Architecture
+## How it works
 
 <p align="center">
-  <img src="docs/assets/readme/architecture.png"
-       alt="TENDRIL system architecture: TENDRIL Link, secure connection, TENDRIL host control plane, Herdr runtime, model providers"
-       width="100%">
+  <picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/architecture-mobile.webp">
+    <img src="docs/assets/readme/nocturne/architecture.webp" alt="TENDRIL Link asks Termux, Termux uses SSH, directly or through a jump host, to reach TENDRIL on each computer, which reads Herdr. Notifications travel over ntfy." width="100%">
+  </picture>
 </p>
 
-1. **TENDRIL Link** — the phone surface: monitor, schedule, recover,
-   inspect, update, enter sessions.
-2. **Secure connection** — Tailscale for reachability; Mosh for
-   interactive sessions, with SSH as the fallback; plain SSH in BatchMode
-   for every background call the app makes.
-3. **TENDRIL host** — `remote-agents` and a handful of standard-library
-   Python modules: the live snapshot, scheduler, capacity, health
-   guardian, notifier, pairing and the phone update channel. Two user
-   systemd timers and one watcher service. No database, no daemon you
-   have to babysit.
-4. **Herdr** — the persistent runtime: workspaces, sessions, agents (Pi,
-   Claude Code, Codex) and their subagents.
-5. **Model providers** — identities discovered from current/recent host
-   activity; authoritative quota metrics appear only where a provider
-   adapter can report them.
+- **TENDRIL Link**, the Android app, holds no SSH key and opens no SSH connection. It hands a fixed set of commands to Termux.
+- **Termux** holds the phone's own SSH key and connects: directly, over Tailscale, or, with v0.3.3, through a jump host. Mosh carries interactive sessions where it can, SSH everywhere else.
+- **TENDRIL on the host** is standard-library Python and a little shell. It reads Herdr, keeps the schedule and answers with one document. There is no database and no inbound port of its own.
+- **Herdr** is the runtime. It owns the workspaces, the panes and the agents in them.
+- **Notifications** travel over [ntfy](https://ntfy.sh), or a server of your own, on a private topic each host makes for itself.
 
-Three flows connect them: *control* (you direct the agents), *state*
-(live sessions and activity flow back), *notify / recovery* (events,
-alerts and revives).
+The host is the authority on everything durable. Details: [architecture](docs/ARCHITECTURE.md) · [the contract between phone and host](docs/LINK-CONTRACT-0.2.md).
 
-**TENDRIL is the control plane. Herdr is the runtime.** The host is the
-authority on everything durable; the phone renders what the host reports
-and asks it to act. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-and the binding phone ↔ host contract,
-[docs/LINK-CONTRACT-0.2.md](docs/LINK-CONTRACT-0.2.md).
+### What works where
 
-<p align="center">
-  <img src="docs/assets/readme/board-03-reliability-recovery.png"
-       alt="TENDRIL Link: NEEDS YOU, HERDR OFFLINE with Revive Herdr, diagnostics and host pairing"
-       width="100%">
-</p>
+| | Linux with systemd | Linux without systemd, containers | macOS |
+|---|:---:|:---:|:---:|
+| Sessions, Topology, Dossier, exact entry | ✓ | ✓ | terminal only |
+| Capacity | ✓ | ✓ | – |
+| Scheduling, guardian, notifications | ✓ | v0.3.3, with `tendril keep` | notifications |
 
-## It tells the truth about the system
+A headless server needs no desktop, but something there has to run the scheduler. With systemd that is a user timer. Without it, v0.3.3 brings `tendril keep`, one foreground process that your machine's own start script has to start, and start again if it ends.
 
-A control plane that guesses is worse than none. TENDRIL keeps the
-failure states apart, because they need different things from you:
+Agents: Pi, Claude Code and Codex, with the detail each of them records. Quota windows appear only for providers that report them, and only after you switch that source on. There is no TENDRIL Link for iOS yet; the terminal console works from any SSH client.
 
-- **Unreachable is not offline.** If your phone can't reach the host,
-  that's a network problem. If the host answers but Herdr doesn't, the
-  phone says **HERDR OFFLINE** — *host reachable, Herdr stopped 21 s
-  ago* — and offers **Revive Herdr**.
-- **Stopped on purpose is not crashed.** `tendril herdr stop` sets a
-  guard. The guardian stays quiet, and the phone won't offer to undo your
-  decision.
-- **Recovery is explicit.** A guardian checks Herdr every 30 seconds and
-  notifies you once when it goes down and once when it's back. It never
-  restarts anything by itself. Revive is your call: one rate-limited
-  restart that is only reported as done once Herdr is verifiably serving
-  again.
-- **Human attention comes first.** **NEEDS YOU** lists every agent
-  waiting on input, and how long it has waited. Otherwise HOME shows the
-  most recently active session; tapping it opens that exact pane's dossier.
-- **Diagnostics show the real boundaries.** Termux, its permission, the
-  launcher, the SSH alias, deep links, the notification bridge, the host,
-  Herdr, TENDRIL and the notifier — each with its own state, so a broken
-  link is named rather than implied.
+## It says what it knows
 
-<p align="center">
-  <img src="docs/assets/readme/board-04-release-loop.png"
-       alt="TENDRIL Link release loop: update available, installed, link established"
-       width="100%">
-</p>
+A control plane that guesses is worse than none.
 
-## Updates
-
-The host is the update server for its phones.
-
-When a newer production-signed TENDRIL Link build is staged, Link notices
-it after connecting and marks HOME with a small lime update indicator.
-
-About shows the available build and runs the trusted update flow.
-
-The APK travels over the user's existing host connection, is checked against
-its release manifest, SHA-256, package identity and pinned production signer,
-then handed to Android's installer.
-
-Android still asks for confirmation.
-
-After installation, Link keeps its pairing and returns to **up to date**.
-
-`tendril --upgrade` remains available from Termux as the CLI fallback.
-
-The mechanics, for the record: the host stages a build with
-`tendril --link-stage`, which checks the build's manifest against the APK,
-pins its signing key, and refuses a signer change or a downgrade. Link
-re-verifies the same bytes — package, version, signer — before handing them
-to Android, and a newer build stays marked until it is installed, even if a
-later check fails. On the host, `tendril --upgrade` updates TENDRIL itself
-by fast-forwarding a clean checkout; your configuration and notification
-topic are left byte-for-byte untouched.
-
-## Compatibility (v0.2.6)
-
-| | Supported | Status |
-|---|---|---|
-| Host — Linux | systemd user session, Herdr 0.9.3+ / current supported runtime, Python 3.9+ (stdlib only), OpenSSH | ✅ Full TENDRIL feature set; physically exercised daily |
-| Host — macOS | selector, attach and notifications where the underlying dependencies work | 🟡 Terminal/SSH use is supported; the Linux systemd scheduler/guardian integration is not available in the same form |
-| Phone — Android | Android 8+, [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (or a supported classic Termux distribution), TENDRIL Link | ✅ Full handheld experience physically certified end-to-end on the S21: pairing, sessions, exact entry, notifications, scheduling, capacity, recovery and production-signed updates |
-| Phone — iPhone / iPad | any terminal client capable of connecting to the host over SSH, with Mosh preferred where available | 🟡 terminal access today; full TENDRIL Link experience coming soon |
-| Network | Tailscale recommended; SSH required; Mosh preferred for interactive mobile sessions | ✅ |
-
-**iPhone / iPad.** TENDRIL's terminal interface does not require Android.
-From an iPhone or iPad, a terminal client that can reach the host over SSH
-(or Mosh, preferred for long-lived mobile sessions) can run:
-
-```sh
-tendril
-```
-
-The TUI itself runs on the host, so the mobile terminal is simply another
-window into the same control plane. Clients with Mosh support are
-preferable; plain SSH remains usable. No ntfy setup is required for this:
-the private notification integration belongs to the richer asynchronous
-TENDRIL Link experience — push notifications, exact-session deep links and
-background handheld awareness — not to the terminal.
-
-Full TENDRIL Link support for iOS is planned. Today, iPhone and iPad users
-can use the complete terminal-native TENDRIL interface over SSH/Mosh;
-native handheld notifications and Link-style deep integration are coming
-later. See [docs/IOS_BLINK.md](docs/IOS_BLINK.md) for a worked example
-with Blink Shell.
-
-## Day to day
-
-```sh
-tendril                       # the selector (from the phone: Termux or Link → Open Tendril)
-tendril enter <id>            # focus + attach an exact workspace or pane (w15, w15:p3)
-tendril snapshot --json       # the live workspace/agent mirror the app renders
-tendril capacity status       # provider windows, resets and usage as a table
-tendril schedule list         # scheduled tasks, newest first
-tendril health --json         # Herdr, TENDRIL and service states (no secrets)
-tendril herdr restart         # the verified revive
-tendril herdr stop | start    # intentional stop (sets the guard) / start (clears it)
-tendril install               # establish, repair or verify the supported installation (host or phone)
-tendril --pair                # pairing QR + the same code as text for TENDRIL Link
-tendril --upgrade             # refresh or upgrade an existing TENDRIL installation (host: TENDRIL itself · phone: launchers + Link)
-herdr-notify --test           # send a test notification
-```
-
-In the selector, every key is a single press: ↑/↓ and Enter (or a number
-and Enter) attach, **N** opens a new shell, **I** shows host info, **R**
-refreshes, **Q** quits, **L** returns to TENDRIL Link, and **?** shows the
-key reference. Inside a session, **Alt+D** (or **Ctrl+B d**) detaches back
-to the selector; your agents keep running.
-
-`tendril --help` lists everything else.
+- **Unreachable, offline and stopped are three things.** The network failed, Herdr is down, or you stopped it. Each has its own words and its own way out.
+- **Old data looks old.** A reading keeps its age. A host that has not answered is not online.
+- **A task is not run twice behind your back.** If the host disappears while a task is running, it is marked interrupted. With v0.3.3, every occurrence a repeating task missed is written down, with the reason.
+- **Reviving is your decision.** The guardian tells you that Herdr went down. It never restarts it by itself.
 
 ## Security
 
-TENDRIL lives inside the trust you already set up: your tailnet, your SSH
-keys, your user account. No root, no inbound ports beyond tailnet SSH and
-Mosh, no accounts, no analytics, no TENDRIL cloud.
+TENDRIL lives inside the trust you already have: your SSH keys, your user account, your network. No root, no account, no analytics, no TENDRIL cloud.
 
-- **Link can only ask, never command.** It sends a fixed set of verbs to
-  `~/bin/tendril` as argument arrays. Every variable argument is
-  validated on the phone *and* on the host. There is no field anywhere
-  that becomes a shell command.
-- **The phone can revive Herdr but can't stop it.** Stop and start are
-  host-only.
-- **Updates are pinned and confirmed.** Host-staged builds are checked
-  against their manifest and signing key, re-verified by the app, and
-  installed only after Android asks you.
-- **Credentials stay put.** Capacity's network adapters are off until
-  you enable them, and they never print or store tokens. `health` and
-  `capacity` output carries no secrets.
-- **Pairing codes are secrets.** They can carry your read-only
-  notification token.
+- **The phone can ask, not command.** The app sends a fixed set of verbs as argument lists. Every argument is checked on the phone and again on the host. No field becomes a shell command.
+- **Every machine is its key.** The key in the pairing code is compared with the one that answers. With v0.3.3, a key that changes later makes the phone withhold that host's data and say why.
+- **Treat a pairing code like a password.** It never contains a private key, but it lets a phone in while it is valid.
+- **Updates are pinned.** The app checks package, version and signing certificate before it hands a build to Android, and Android asks you.
+- **The phone cannot stop Herdr.** Stopping is for a person at the machine.
 
-The full model is in [SECURITY.md](SECURITY.md).
+The full model, including what is out of scope: [SECURITY.md](SECURITY.md).
+
+## Every day
+
+```sh
+tendril                      # the console: pick a session and enter it
+tendril enter w15:p3         # one exact pane
+tendril schedule list        # tasks, newest first
+tendril capacity status      # provider windows and resets
+tendril health --json        # Herdr, TENDRIL and its services
+tendril --upgrade            # update this machine; in Termux, the phone
+```
+
+In the console `?` lists the keys. In a session, **Alt+D** detaches and leaves it running. `tendril --help` has the rest.
+
+**Updating.** `tendril --upgrade` fast-forwards a clean checkout and leaves your configuration and notification topic as they are. TENDRIL Link learns from its host that a newer build is there, and installs it over the old one with its pairings kept.
+
+## Why this exists
+
+Remote access was never the problem. SSH gives you a shell, Mosh keeps it alive on a train, Tailscale makes the machine reachable, and Herdr gets the most important decision right: the agents live on your machine.
+
+The problem starts one layer above. With several agents across several computers, "can I reach the machine?" is the least interesting question. Which one is working? Which one is waiting for me? What finished? What did it cost? Will the thing I planned for four in the morning really run?
+
+I wanted to leave the desk and still know. So TENDRIL does that one thing, and gets out of the way when you want the terminal itself.
+
+Don't replace good tools. Compose them beautifully.
+
+**The edge is yours.**
 
 ## Contributing
 
-The host is plain Python standard library and POSIX `sh`. The test suite
-needs nothing else:
+The host is plain standard-library Python and POSIX `sh`, and so is its test suite:
 
 ```sh
 python3 -m unittest discover -s tests
 ```
 
-CI runs it on Ubuntu and macOS. Issues and pull requests are welcome; for
-anything touching what the phone may ask the host to do, read
-[docs/LINK-CONTRACT-0.2.md](docs/LINK-CONTRACT-0.2.md) first.
+Issues and pull requests are welcome. Before changing what a phone may ask a host to do, read [the contract](docs/LINK-CONTRACT-0.2.md). More reading: [changelog](CHANGELOG.md) · [deep links](docs/DEEPLINK.md).
 
-More reading: [Android](docs/ANDROID.md) ·
-[setup guide](docs/TENDRIL-SETUP-GUIDE.md) · [macOS](docs/MACOS.md) ·
-[iOS / Blink](docs/IOS_BLINK.md) · [deep links](docs/DEEPLINK.md) ·
-[architecture](docs/ARCHITECTURE.md) · [security](SECURITY.md).
-`./install --doctor` checks a host without changing anything;
-`./uninstall` removes TENDRIL and asks before touching your configuration.
+## Acknowledgements and licence
 
-## Licence
+TENDRIL stands on [Herdr](https://herdr.dev), [OpenSSH](https://www.openssh.com), [Mosh](https://mosh.org), [Termux](https://termux.dev), [ntfy](https://ntfy.sh) and [Tailscale](https://tailscale.com). The app is set in Geist and IBM Plex Mono (SIL Open Font License). Product names belong to their owners; none of them endorses TENDRIL.
 
-[MIT](LICENSE). The edge is yours.
+[MIT](LICENSE). Every screen on this page is an unretouched capture of the v0.3.3 candidate, build 858, on the Android emulator with synthetic sessions: [provenance](docs/assets/readme/nocturne/PROVENANCE.md).

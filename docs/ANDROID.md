@@ -1,5 +1,7 @@
 ## Android (Termux) setup
 
+> This guide is for **v0.2.6**, the current release. v0.3.3 is a release candidate: [what it changes](V0.3.3.md).
+
 ## 0. Pair your phone (fastest path)
 
 On the host, run `tendril --pair`. It prints the host identity, the

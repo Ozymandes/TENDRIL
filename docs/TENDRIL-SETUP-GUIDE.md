@@ -1,5 +1,7 @@
 # TENDRIL Setup Guide for Beginners
 
+> This guide is for **v0.2.6**, the current release. v0.3.3 is a release candidate: [what it changes](V0.3.3.md).
+
 Control your AI coding agents (like Claude Code) from your Android phone.
 The agents run on your Linux computer. Your phone is only the remote control.
 
