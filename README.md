@@ -6,19 +6,14 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/Ozymandes/TENDRIL/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Ozymandes/TENDRIL?style=flat-square&label=release&labelColor=0B0F11&color=CBFD75"></a>
-  <a href="https://github.com/Ozymandes/TENDRIL/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/Ozymandes/TENDRIL/ci.yml?branch=main&style=flat-square&label=tests&labelColor=0B0F11"></a>
-  <a href="https://herdr.dev"><img alt="Runtime: Herdr 0.9.3+" src="https://img.shields.io/badge/runtime-Herdr%200.9.3%2B-6FD3DE?style=flat-square&labelColor=0B0F11"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-CBFD75?style=flat-square&labelColor=0B0F11"></a>
+  <a href="docs/V0.3.3.md"><picture>
+    <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/rail-mobile.svg">
+    <img src="docs/assets/readme/nocturne/rail.svg" alt="TENDRIL / Nocturne · Android + Linux · MIT license · v0.3.3 release candidate">
+  </picture></a>
 </p>
 
 <p align="center">
-  <a href="#the-instrument">The instrument</a> ·
-  <a href="#your-computers-together">Your computers</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#security">Security</a> ·
-  <a href="#reference">Reference</a> ·
-  <a href="docs/V0.3.3.md">v0.3.3</a>
+  <sub><a href="#the-instrument">Instrument</a> &nbsp;·&nbsp; <a href="#install">Install</a> &nbsp;·&nbsp; <a href="#security">Security</a> &nbsp;·&nbsp; <a href="#reference">Reference</a></sub>
 </p>
 
 Your agents don't stop working when you walk away. Why should you have to stay?
@@ -362,6 +357,8 @@ Issues and pull requests are welcome. The test suite needs nothing but Python:
 ```sh
 python3 -u tests/run_suite.py
 ```
+
+It runs on Linux and macOS for every change: [build status](https://github.com/Ozymandes/TENDRIL/actions/workflows/ci.yml).
 
 Before changing what a phone may ask a host to do, read [the contract](docs/LINK-CONTRACT-0.2.md).
 
