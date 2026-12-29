@@ -644,7 +644,7 @@ def attach(row, pane=None):
     _trace("attach-exec")
     keys = _herdr_keys()
     det = [_render_chord(c, keys)
-           for c in ((keys or {}).get("detach") or ["prefix+d", "alt+d"])
+           for c in ((keys or {}).get("detach") or [_HERDR_DETACH, "alt+d"])
            if c.lower() != "ctrl+home"]
     det_label = " \u00b7 ".join(det) if det else "Alt+D"
     if _bridge_enabled():
@@ -663,29 +663,76 @@ def attach(row, pane=None):
 # transformForModifiers: KEYMOD_CTRL -> xterm modifier 5). Herdr's key grammar
 # has no Home key in any modifier combination, so `herdr session attach` runs
 # behind a transparent PTY bridge that rewrites exactly those six bytes to the
-# Alt+D detach (`ESC d`) Herdr already binds. Every other byte — including
-# plain Home (`ESC [ H`) — is forwarded unchanged. Herdr's config is untouched;
-# Alt+D and Ctrl+B d keep working. The host TTY bridge is enabled by default;
-# TENDRIL_DETACH_BRIDGE=0 turns it off.
+# detach key of THIS machine's Herdr. That key differs: where TENDRIL manages
+# Herdr's keys it is Alt+D (`ESC d`); a Herdr nobody configured, which is what
+# `./install --shared` leaves alone, knows only prefix q, and an Alt+D sent
+# there went to the agent instead. Alt+D itself is the detach TENDRIL names
+# everywhere, so there it is translated too, unless that Herdr uses it.
+# Every other byte — including plain Home (`ESC [ H`) — is forwarded
+# unchanged, and Herdr's config is untouched. The host TTY bridge is enabled
+# by default; TENDRIL_DETACH_BRIDGE=0 turns it off.
 _CTRL_HOME = b"\x1b[1;5H"
 _ALT_D = b"\x1bd"
+_HERDR_DETACH = "prefix+q"                      # Herdr's own default
 # How long a byte run that could still become Ctrl+Home is held. A key's bytes
 # arrive together; a lone Escape is the key itself, and it must reach the pane
 # whatever the screen is doing meanwhile.
 _HOLD_S = 0.03
 
 
-def _detach_translate(data):
-    """(tail, out): rewrite Ctrl+Home to the detach; hold a trailing byte
-    run that could still complete Ctrl+Home; forward all else unchanged."""
+def _chord_bytes(chord, prefix):
+    """What a terminal sends for one Herdr chord, or None where no terminal
+    without a key protocol of its own could send it."""
+    parts = chord.strip().lower().split("+")
+    if parts[0] == "prefix":
+        lead, rest = _chord_bytes(prefix, ""), _chord_bytes("+".join(parts[1:]), "")
+        return lead + rest if prefix and lead and rest else None
+    *mods, key = parts
+    key = {"space": " ", "esc": "\x1b", "tab": "\t", "enter": "\r", "minus": "-",
+           "comma": ",", "ampersand": "&", "backtick": "`"}.get(key, key)
+    if len(key) != 1 or not key.isascii() or set(mods) - {"ctrl", "alt", "shift"}:
+        return None
+    if "shift" in mods:
+        if not key.isalpha():
+            return None
+        key = key.upper()
+    code = key.encode("ascii")
+    if "ctrl" in mods:
+        if "shift" in mods or not (key.isalpha() or key in " [\\]^_"):
+            return None                       # no control byte of its own
+        code = b"\0" if key == " " else bytes([ord(key.upper()) & 0x1f])
+    return b"\x1b" + code if "alt" in mods else code
+
+
+def _detach_keys(keys=None):
+    """(what Ctrl+Home becomes, whether a typed Alt+D becomes it too)."""
+    keys = _herdr_keys() if keys is None else keys
+    prefix = keys.get("__prefix") or "ctrl+b"
+    chords = [c.strip().lower() for c in keys.get("detach") or [_HERDR_DETACH]]
+    if "alt+d" in chords:
+        return _ALT_D, False
+    sends = next((b for b in (_chord_bytes(c, prefix) for c in chords) if b), None)
+    if sends is None:
+        return _ALT_D, False                  # nothing better is known
+    taken = any(c.strip().lower() == "alt+d" for a, v in keys.items()
+                if isinstance(v, list) for c in v)
+    return sends, not taken
+
+
+def _detach_translate(data, detach=_ALT_D, alt_d=False):
+    """(tail, out): rewrite Ctrl+Home, and with alt_d a typed Alt+D, to the
+    detach; hold a trailing byte run that could still complete Ctrl+Home;
+    forward all else unchanged."""
     out = bytearray()
     while True:
-        i = data.find(_CTRL_HOME)
-        if i < 0:
+        at = [(i, k) for k in ((_CTRL_HOME, _ALT_D) if alt_d else (_CTRL_HOME,))
+              for i in (data.find(k),) if i >= 0]
+        if not at:
             break
+        i, k = min(at)
         out += data[:i]
-        out += _ALT_D
-        data = data[i + len(_CTRL_HOME):]
+        out += detach
+        data = data[i + len(k):]
     hold = 0
     for k in range(min(len(data), len(_CTRL_HOME) - 1), 0, -1):
         if _CTRL_HOME.startswith(data[-k:]):
@@ -778,6 +825,7 @@ def _attach_session():
     out_tail = b""
     tail_at = out_at = 0.0
     termux = _termux_client()
+    detach = _detach_keys()
     reaped = False
     try:
         while True:
@@ -795,7 +843,7 @@ def _attach_session():
                 data = os.read(fd, 4096)
                 if not data:
                     break
-                tail, out = _detach_translate(tail + data)
+                tail, out = _detach_translate(tail + data, *detach)
                 tail_at = time.monotonic()
                 if out:
                     _write_all(master, out)
@@ -1549,6 +1597,8 @@ def help_screen():
         if c.lower() == "ctrl+home":
             continue                     # the bridge row below owns it
         mirror_rows.append((_render_chord(c, keys), "detach to selector"))
+    if _bridge_enabled() and _detach_keys(keys)[1]:
+        mirror_rows.append(("Alt+D", "detach (host bridge)"))
     mirror_rows.append(("Ctrl+Home", "detach (host bridge)"))
     full_rows = []
     spec = [
