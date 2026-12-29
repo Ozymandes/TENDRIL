@@ -151,8 +151,9 @@ using **host time** echoed by the snapshot `generated_at`), `on_reset`
 | add (validated) | — | QUEUED (`at`) · WAITING_FOR_RESET (`on_reset`, resets_at known) · WAITING_FOR_CAPACITY (`when_available`, or `on_reset` with unknown resets_at) |
 | clock ≥ at, provider not exhausted | QUEUED | READY |
 | clock ≥ at, provider exhausted | QUEUED | WAITING_FOR_CAPACITY |
-| clock ≥ resets_at and fresh sample not exhausted (or no 429 newer than resets_at) | WAITING_FOR_RESET | READY |
-| provider state ∈ {ready, pressure, critical} | WAITING_FOR_CAPACITY | READY |
+| the limiting window renewed **and** the provider reports usable capacity since | WAITING_FOR_RESET | READY |
+| a reset time turns up (`on_reset` only) | WAITING_FOR_CAPACITY | WAITING_FOR_RESET |
+| provider state ∈ {ready, pressure, critical} (`on_reset`: only once it was seen used up) | WAITING_FOR_CAPACITY | READY |
 | tick writes RUNNING + launch_token (fsync) **then** launches | READY | RUNNING |
 | launch error | RUNNING | FAILED (`launch refused` / `workspace missing` / `prompt rejected`) |
 | RUNNING with no pane after crash | RUNNING | FAILED (`interrupted`) — never relaunched |
@@ -162,6 +163,16 @@ using **host time** echoed by the snapshot `generated_at`), `on_reset`
 | cancel | RUNNING | refused (`running — open the session to stop it`) |
 Terminal states are immutable. Duplicate add (same id or same fingerprint
 within 60 s) is refused.
+
+`on_reset` and `when_available` are different triggers. `when_available` runs
+as soon as the provider reports room; it needs no reset. `on_reset` waits for
+the **limiting** window: the last reset among the windows that are used up
+(≥ 98 % or an active 429), never a window with allowance left. With nothing
+used up it is the next reported reset. If the provider is exhausted, or cannot
+be judged, and does not say which window it is, the last reported reset is
+used. `resets_at`/`due_at` follow what the provider reports until the renewal.
+After it the task runs once, when a reading that knows of the renewal shows
+usable capacity; until then it stays and says so in `reason`.
 
 Launch (argv only): new tab/pane in the target workspace →
 `herdr agent start <name> --kind <harness> --pane <pane>` →

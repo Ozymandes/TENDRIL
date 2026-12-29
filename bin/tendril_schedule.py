@@ -7,9 +7,10 @@ State machine (every row of contract §3 is implemented in tick()):
         └─► WAITING_FOR_CAPACITY (`when_available`, or `on_reset` unknown)
     clock ≥ at, provider not exhausted            QUEUED              → READY
     clock ≥ at, provider exhausted                QUEUED              → WAITING_FOR_CAPACITY
-    clock ≥ resets_at and fresh sample not
-    exhausted (or no 429 newer than resets_at)    WAITING_FOR_RESET   → READY
-    provider ∈ {ready, pressure, critical}        WAITING_FOR_CAPACITY → READY
+    limiting window renewed AND the provider
+    reports usable capacity since                 WAITING_FOR_RESET   → READY
+    a reset time turns up (`on_reset` only)       WAITING_FOR_CAPACITY → WAITING_FOR_RESET
+    provider ∈ {ready, pressure, critical}        WAITING_FOR_CAPACITY → READY (`on_reset`: only after it was used up)
     RUNNING + launch_token persisted (fsync)
     BEFORE launching                              READY               → RUNNING
     launch error                                  RUNNING             → FAILED
@@ -90,6 +91,10 @@ FAILED = "FAILED"
 CANCELLED = "CANCELLED"
 PAUSED = "PAUSED"
 TERMINAL = (DONE, FAILED, CANCELLED)
+
+USABLE = ("ready", "pressure", "critical")   # tendril_capacity's states
+USED_UP_PCT = 98.0            # = tendril_capacity.EXHAUSTED_PCT
+RESET_JITTER_S = 60           # a reset time that moves less has not moved
 
 TRIGGER_KINDS = ("at", "on_reset", "when_available")
 
@@ -749,21 +754,18 @@ def _arm(task, capacity):
     trigger = task["trigger"]
     task["resets_at"] = None
     task["due_at"] = None
-    task.pop("reason", None)
-    task.pop("target_wait_since", None)
+    for k in ("reason", "target_wait_since", "reset_kind", "reset_limited"):
+        task.pop(k, None)
     if trigger["kind"] == "at":
         task["state"] = QUEUED
         task["due_at"] = trigger["at"]
     elif trigger["kind"] == "when_available":
         task["state"] = WAITING_FOR_CAPACITY
     else:                                   # on_reset
-        resets = _later_reset(_capacity_of(capacity, trigger["provider"]))
-        if isinstance(resets, int):
-            task["state"] = WAITING_FOR_RESET
-            task["resets_at"] = resets
-            task["due_at"] = resets
-        else:
-            task["state"] = WAITING_FOR_CAPACITY
+        _await_reset(task, _reset_target(
+            _capacity_of(capacity, trigger["provider"])))
+        task["state"] = WAITING_FOR_CAPACITY if task["resets_at"] is None \
+            else WAITING_FOR_RESET
 
 
 # ---------------------------------------------------------------- mutations
@@ -859,8 +861,10 @@ def update_task(path, task_id, payload, now, capacity=None, which=None,
         was_paused = task["state"] == PAUSED
         timing = {"trigger", "repeat"} & set(changed)
         keep = {k: task.get(k) for k in ("state", "due_at", "resets_at",
-                                         "reason")}
-        for k in FIELDS + ("fingerprint", "state", "due_at", "resets_at"):
+                                         "reason", "reset_kind",
+                                         "reset_limited")}
+        for k in FIELDS + ("fingerprint", "state", "due_at", "resets_at",
+                           "reset_kind", "reset_limited"):
             if k in built:
                 task[k] = built[k]
             else:
@@ -880,6 +884,7 @@ def update_task(path, task_id, payload, now, capacity=None, which=None,
                 # re-judged by the next tick, from a state that kind of
                 # trigger can actually leave again
                 task["state"] = QUEUED if task["trigger"]["kind"] == "at" \
+                    else WAITING_FOR_RESET if task.get("resets_at") \
                     else WAITING_FOR_CAPACITY
         if "workspace" in changed:
             task["workspace_label"] = ""
@@ -1037,16 +1042,46 @@ def _capacity_of(capacity, provider):
     return entry if isinstance(entry, dict) else None
 
 
-def _later_reset(entry):
-    """Max resets_at across the provider's windows, or None."""
-    if not entry:
-        return None
-    out = None
-    for w in entry.get("windows") or []:
-        r = w.get("resets_at") if isinstance(w, dict) else None
-        if isinstance(r, int) and not isinstance(r, bool):
-            out = r if out is None else max(out, r)
-    return out
+def _reset_target(entry):
+    """(resets_at|None, kind|None, limited): the renewal ON RESET waits for.
+
+    limited - a quota is used up now. Every used-up window has to renew before
+    anything runs, so it is the LAST of theirs; a window with allowance left
+    is never waited for. When the provider says it is used up but no window
+    says which one, the last reported reset is the safe answer.
+    not limited - nothing holds the provider back: the NEXT reported reset,
+    or the last one when the provider's state cannot be judged at all.
+    A tool-call allowance never limits prompts and is no candidate."""
+    def last(ws):
+        return max(ws, key=lambda w: w["resets_at"]) if ws else None
+    windows = [w for w in (entry or {}).get("windows") or []
+               if isinstance(w, dict) and w.get("measure") != "tool_calls"]
+    timed = [w for w in windows if isinstance(w.get("resets_at"), int)
+             and not isinstance(w.get("resets_at"), bool)]
+    state = (entry or {}).get("state")
+
+    def used_up(w):
+        pct = w.get("used_pct")
+        if pct is None:                       # the active-429 window
+            return state == "exhausted"
+        return pct >= USED_UP_PCT
+    spent = [w for w in windows if used_up(w)]
+    limited = bool(spent) or state == "exhausted"
+    if spent:
+        pick = last([w for w in timed if used_up(w)])
+    elif limited or state not in USABLE:
+        pick = last(timed)
+    else:
+        pick = min(timed, key=lambda w: w["resets_at"]) if timed else None
+    if pick is None:
+        return None, None, limited
+    return pick["resets_at"], pick.get("kind"), limited
+
+
+def _await_reset(task, target):
+    """Write down which renewal an ON RESET task waits for."""
+    task["resets_at"], task["reset_kind"], task["reset_limited"] = target
+    task["due_at"] = task["resets_at"]
 
 
 def _notify(notifier, task, kind):
@@ -1086,21 +1121,69 @@ def _queued_tick(task, now, capacity):
     return _transition(task, task["state"], READY, now)
 
 
+def _renewed_early(task, entry, resets):
+    """The used-up window this task waits for has allowance again AND a new
+    period (a later reset, or none started yet). Allowance that merely comes
+    back inside the same period is what CAPACITY is for, not a reset."""
+    if not task.get("reset_limited") or not task.get("reset_kind"):
+        return False
+    for w in entry.get("windows") or []:
+        if isinstance(w, dict) and w.get("kind") == task["reset_kind"] \
+                and w.get("measure") != "tool_calls" \
+                and w.get("used_pct") is not None:
+            r = w.get("resets_at")
+            return r is None or r > resets + RESET_JITTER_S
+    return False
+
+
+def _confirms(task, entry, resets):
+    """The provider reports usable capacity, from a reading that knows of the
+    renewal: it was taken after it, or shows the window's new period. (A
+    passed window is dropped from an older reading, whose remaining windows
+    would look usable without saying anything about this one.)"""
+    if not entry or entry.get("state") not in USABLE:
+        return False
+    if (entry.get("observed_at") or 0) >= resets:
+        return True
+    return any(isinstance(w, dict) and w.get("kind") == task.get("reset_kind")
+               and (w.get("resets_at") is None or w["resets_at"] > resets)
+               for w in entry.get("windows") or [])
+
+
 def _reset_tick(task, now, capacity):
-    entry = _capacity_of(capacity, (task.get("trigger") or {}).get("provider"))
+    """ON RESET: the limiting quota renews, THEN the provider confirms usable
+    capacity, then it runs - once. Until the renewal the target follows what
+    the provider reports; after it, only a used-up quota can move it on (the
+    renewed window's own next reset must not, or it would never run)."""
+    provider = (task.get("trigger") or {}).get("provider")
+    entry = _capacity_of(capacity, provider)
     resets = task.get("resets_at")
-    late = _later_reset(entry)
-    if isinstance(late, int) and isinstance(resets, int) and late > resets:
-        task["resets_at"] = late              # refresh if the reset moved later
-        if (task.get("trigger") or {}).get("kind") == "on_reset":
-            task["due_at"] = late
-        resets = late
-    if not isinstance(resets, int) or now < resets:
+    if not isinstance(resets, int):           # hand-edited store: arm again
+        task["state"] = WAITING_FOR_CAPACITY
         return None
-    if entry and entry.get("state") == "exhausted":
+    target = _reset_target(entry)
+    if now < resets:
+        if target[2] is False and entry and entry.get("state") in USABLE \
+                and task.get("reset_limited"):
+            if not _renewed_early(task, entry, resets):
+                return None                   # room, but no reset: keep waiting
+            task["resets_at"] = task["due_at"] = int(now)
+            return _transition(task, task["state"], READY, now)
+        if target[0] is not None and target[0] > now \
+                and (target[2] or entry.get("state") in USABLE):
+            _await_reset(task, target)
         return None
-    # fresh sample not exhausted, or no evidence of a newer 429 → READY
-    return _transition(task, task["state"], READY, now)
+    if target[2]:                             # still, or again, used up
+        if target[0] is not None and target[0] > now:
+            _await_reset(task, target)
+        task.pop("reason", None)
+        return None
+    if _confirms(task, entry, resets):
+        task.pop("reason", None)
+        return _transition(task, task["state"], READY, now)
+    task["reason"] = "waiting for %s to confirm capacity" \
+        % (provider or "")[:16]
+    return None
 
 
 def _no_capacity_reason(provider):
@@ -1108,9 +1191,34 @@ def _no_capacity_reason(provider):
     return "%s does not report capacity to this host" % (provider or "")[:16]
 
 
+def _unknown_reset_tick(task, now, entry):
+    """ON RESET armed without a reset time. (handled, event|None): a used-up
+    quota with allowance again has renewed; a reset time that turns up is
+    waited for; usable capacity alone is NOT a reset and never runs it."""
+    target = _reset_target(entry)
+    if target[2]:
+        task["reset_limited"] = True
+    usable = bool(entry) and entry.get("state") in USABLE
+    if usable and task.get("reset_limited") and not target[2]:
+        return False, None                    # renewed: run it as usable
+    if target[0] is not None and target[0] > now and (usable or target[2]):
+        task.pop("reason", None)
+        _await_reset(task, target)
+        return True, _transition(task, task["state"], WAITING_FOR_RESET, now)
+    if usable:
+        task["reason"] = "%s reports no coming reset" % (
+            (task.get("trigger") or {}).get("provider") or "")[:16]
+        return True, None
+    return False, None                        # used up or silent: as below
+
+
 def _capacity_tick(task, now, capacity):
     entry = _capacity_of(capacity, (task.get("trigger") or {}).get("provider"))
-    if entry and entry.get("state") in ("ready", "pressure", "critical"):
+    if (task.get("trigger") or {}).get("kind") == "on_reset":
+        handled, ev = _unknown_reset_tick(task, now, entry)
+        if handled:
+            return ev
+    if entry and entry.get("state") in USABLE:
         task.pop("reason", None)              # moving again
         return _transition(task, task["state"], READY, now)
     if entry and entry.get("state") == "exhausted":
@@ -1497,7 +1605,8 @@ def project(task):
     if isinstance(t, dict) and t.get("kind") in (TARGET_NEW,
                                                  TARGET_EXISTING):
         out["target"] = t["kind"]
-    if task.get("state") == WAITING_FOR_CAPACITY and task.get("reason"):
+    if task.get("state") in (WAITING_FOR_CAPACITY, WAITING_FOR_RESET) \
+            and task.get("reason"):
         out["reason"] = task["reason"]
     return out
 

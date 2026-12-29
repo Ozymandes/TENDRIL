@@ -40,6 +40,11 @@ and 0.3.2 lines were internal and are part of this one.
 
 **Scheduling**
 
+- On reset waits for the quota that limits. It waited for the last reset of any
+  window, so a weekly reset days away held a task whose five-hour quota was the
+  only one used up. It now runs once the used-up window has renewed and the
+  provider reports usable capacity; a later reset alone no longer moves it on.
+  On capacity is unchanged: it runs as soon as there is room, without a reset.
 - Edit, pause, resume, and repeat daily, weekly or at an interval, in the time
   zone the task was made in. A stale edit is refused and nothing is overwritten.
 - Every occurrence that did not run is kept, with its reason and how many it
