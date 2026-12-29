@@ -9,6 +9,9 @@
 #                                 target and project roots without asking
 #   install --auto                --yes + the recommended default for every
 #                                 optional step (what setup.sh runs)
+#   install --shared              --auto on a machine other people work on too:
+#                                 only TENDRIL's own files; no Pi extension, no
+#                                 Herdr keybindings. Remembered by --upgrade
 #   install --upgrade             non-interactive refresh (what `tendril --upgrade`
 #                                 runs): binaries, symlink, PATH block, watcher
 #                                 unit; never touches config or notify.env
@@ -29,16 +32,19 @@ HOST_HELPER="$PKG_DIR/bin/tendril_host.py"
 MODE=install
 DRY_RUN=0
 ASSUME_YES=0
+SHARED_MARK="$HOME/.config/remote-agents/shared"
+SHARED=0; [ -e "$SHARED_MARK" ] && SHARED=1      # chosen once, kept by every later run
 AUTO=0      # --auto: every optional step takes its recommended default (setup.sh)
 for arg in "$@"; do
     case $arg in
         --dry-run) DRY_RUN=1 ;;
         --yes)     ASSUME_YES=1 ;;
         --auto)    ASSUME_YES=1; AUTO=1 ;;
+        --shared)  ASSUME_YES=1; AUTO=1; SHARED=1 ;;
         --doctor)  MODE=doctor ;;
         --client)  MODE=client ;;
         --upgrade) MODE=upgrade ;;
-        -h|--help) sed -n '2,11p' "$PKG_DIR/install"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$PKG_DIR/install"; exit 0 ;;
         *) printf 'unknown option: %s (see --help)\n' "$arg" >&2; exit 2 ;;
     esac
 done
@@ -142,6 +148,11 @@ phone_snapshot() {
 # (it is inert when its session already has a name or is a subagent child).
 PI_EXT_DIR="$HOME/.pi/agent/extensions"
 pi_extension() {
+    if [ "$SHARED" = 1 ]; then
+        act "remember that this machine is shared" sh -c 'mkdir -p "${1%/*}" && : > "$1"' sh "$SHARED_MARK"
+        say "  shared machine: the Pi title extension is left out (other people's sessions load it too)"
+        return 0
+    fi
     act "create $PI_EXT_DIR" mkdir -p "$PI_EXT_DIR" || return 1
     act "install $PI_EXT_DIR/tendril-session-title.ts" \
         install_atomic 644 "$PKG_DIR/pi/tendril-session-title.ts" \
@@ -461,23 +472,27 @@ upgrade_install() {
     else
         python3 "$HOST_HELPER" service refresh --pkg "$PKG_DIR" --python "$PYTHON"
     fi
-    # scheduler timer units: content-diffed install; the upgrade ALWAYS
-    # daemon-reloads and enable --nows the timer (§7.4: a timer stopped
-    # out-of-band must come back on the next upgrade) and reports state
+    # scheduler timer units: content-diffed install; PRESERVE mode (the
+    # 2026-11-10 operator directive): unit files install + daemon-reload
+    # only when written; enabled/disabled and active/inactive states are
+    # PRESERVED — the upgrade never activates a disabled timer
     if [ "$DRY_RUN" = "1" ]; then
         python3 "$HOST_HELPER" schedule-unit refresh --pkg "$PKG_DIR" --python "$PYTHON" --dry-run
     else
-        python3 "$HOST_HELPER" schedule-unit refresh --pkg "$PKG_DIR" --python "$PYTHON" --ensure
+        python3 "$HOST_HELPER" schedule-unit refresh --pkg "$PKG_DIR" --python "$PYTHON" --preserve
     fi
-    # guardian timer units (contract §6): same ensured refresh; the tick
+    # guardian timer units (contract §6): same preserved refresh; the tick
     # notifies on Herdr crashes and never restarts anything
     if [ "$DRY_RUN" = "1" ]; then
         python3 "$HOST_HELPER" guardian-unit refresh --pkg "$PKG_DIR" --python "$PYTHON" --dry-run
     else
-        python3 "$HOST_HELPER" guardian-unit refresh --pkg "$PKG_DIR" --python "$PYTHON" --ensure
+        python3 "$HOST_HELPER" guardian-unit refresh --pkg "$PKG_DIR" --python "$PYTHON" --preserve
     fi
     say ""
 
+    if [ "$SHARED" = 1 ]; then
+        say "5) Herdr keybindings: left as they are (shared machine)"
+    else
     say "5) Herdr keybindings (idempotent merge; user lines untouched)"
     HERDR_CONF="$HOME/.config/herdr/config.toml"
     DETACH_HELPER="$PKG_DIR/bin/herdr-bindings.py"
@@ -535,6 +550,7 @@ upgrade_install() {
         else
             say "  switching bindings already complete - nothing to do"
         fi
+    fi
     fi
     say ""
 
@@ -893,6 +909,9 @@ fi
 say ""
 
 # ---------------- 6. herdr keybindings (detach + switching) ----------------
+if [ "$SHARED" = 1 ]; then
+    say "6) Herdr keybindings: left as they are (shared machine)"
+else
 say "6) Herdr keybindings"
 say "     Alt+D         recommended detach (phone: tap ALT then D)"
 say "     Ctrl+Home     optional native detach (only when this Herdr CLI validates it)"
@@ -1000,6 +1019,7 @@ PLAN=$(herdr_detach plan)
     printf '%s\n' "$PLAN" | sed -n 's/^DIGITS=//p' | while IFS='|' read -r keys does; do
         printf '    %-13s %s\n' "$keys" "$does"
     done
+fi
 say ""
 
 stage_link_release

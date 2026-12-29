@@ -94,7 +94,7 @@ class Base(unittest.TestCase):
 
 
 # ---------- fixtures ----------
-def pi_session_line(ts, cwd="/home/u/SECRET_DIR"):
+def pi_session_line(ts, cwd="/home/u/Projects/proj"):
     return {"type": "session", "version": 9, "id": "s1",
             "timestamp": iso(ts), "cwd": cwd}
 
@@ -150,7 +150,7 @@ def pi_tool_result(ts, id_, name, error=False, text="SECRET-RESULT"):
 def cl_assistant(ts, model="claude-test-5", usage=None, content=None,
                  effort="high"):
     return {"parentUuid": "x", "isSidechain": False, "type": "assistant",
-            "timestamp": iso(ts), "effort": effort, "cwd": "/home/u/SECRET_DIR",
+            "timestamp": iso(ts), "effort": effort, "cwd": "/home/u/Projects/proj",
             "message": {"role": "assistant", "model": model,
                         "content": content or [{"type": "text", "text": "hi"}],
                         "usage": usage or {}}}
@@ -163,7 +163,7 @@ def cl_tool_use(ts, id_, name, args):
 
 def cl_user_tool_result(ts, id_, error=False):
     return {"parentUuid": "x", "isSidechain": False, "type": "user",
-            "timestamp": iso(ts), "cwd": "/home/u/SECRET_DIR",
+            "timestamp": iso(ts), "cwd": "/home/u/Projects/proj",
             "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": id_,
                  "is_error": error, "content": "SECRET-OUTPUT"}]}}
@@ -171,7 +171,7 @@ def cl_user_tool_result(ts, id_, error=False):
 
 def cl_user_prompt(ts, text="SECRET-PROMPT hello"):
     return {"parentUuid": None, "isSidechain": False, "type": "user",
-            "timestamp": iso(ts), "cwd": "/home/u/SECRET_DIR",
+            "timestamp": iso(ts), "cwd": "/home/u/Projects/proj",
             "message": {"role": "user", "content": text}}
 
 
@@ -633,7 +633,7 @@ class Privacy(Base):
     def test_no_content_reaches_the_telemetry_dict(self):
         path = self.write_jsonl(os.path.join(
             self.home, ".pi", "agent", "sessions", "proj", "p.jsonl"), [
-            pi_session_line(NOW - 60, cwd="/home/u/SECRET_DIR/deep"),
+            pi_session_line(NOW - 60, cwd="/home/u/Projects/deep-proj"),
             pi_user(NOW - 60, "SECRET-PROMPT deploy to SECRET-HOST"),
             pi_assistant(NOW - 50, pi_usage(1, 1, 0, 0, 0.0),
                          [pi_tool_call("t1", "bash", NOW - 50,
@@ -644,10 +644,13 @@ class Privacy(Base):
             "agent": "pi", "kind": "path", "source": "herdr:pi",
             "value": path})])[0]
         text = json.dumps(res)
-        for needle in ("SECRET", "deploy", "curl", "/home/u", "deep"):
+        # content (prompts, commands, tool-argument paths) never reaches the
+        # wire. v0.3.1 (user-approved 2026-11-07): the session's own recorded
+        # cwd is the ONE disclosed directory fact, sanitised by wire_cwd.
+        for needle in ("SECRET", "deploy", "curl"):
             self.assertNotIn(needle, text)
+        self.assertEqual(res["cwd"], "/home/u/Projects/deep-proj")
         self.assertEqual(res["activity"], "Running a command")
-        self.assertNotIn("cwd", res)
 
 
 # ---------- snapshot wiring ----------
@@ -664,7 +667,7 @@ class SnapshotV3Wiring(unittest.TestCase):
         os.makedirs(os.path.dirname(self.pi_path))
         with open(self.pi_path, "w") as f:
             f.write("".join(dumps(x) + "\n" for x in [
-                pi_session_line(NOW - 120, cwd="/home/u/SECRET_DIR"),
+                pi_session_line(NOW - 120, cwd="/home/u/pi-project"),
                 pi_model_change(NOW - 119),
                 pi_user(NOW - 120, "SECRET-PROMPT hi"),
                 pi_assistant(NOW - 60, pi_usage(42, 9, 0, 0, 0.111),
@@ -682,13 +685,13 @@ class SnapshotV3Wiring(unittest.TestCase):
             "agents": [
                 {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1",
                  "agent": "pi", "agent_status": "working", "focused": True,
-                 "cwd": "/home/u/SECRET_DIR",
+                 "cwd": "/home/u/herdr-reported",
                  "agent_session": {"agent": "pi", "kind": "path",
                                    "source": "herdr:pi",
                                    "value": self.pi_path}},
                 {"pane_id": "w2:p2", "workspace_id": "w2", "tab_id": "w2:t2",
                  "agent": "codex", "agent_status": "idle", "focused": False,
-                 "cwd": "/home/u/SECRET_DIR",
+                 "cwd": "/home/u/herdr-reported",
                  "agent_session": {"agent": "codex", "kind": "id",
                                    "source": "herdr:codex",
                                    "value": "roll-xyz"}},
@@ -738,7 +741,14 @@ class SnapshotV3Wiring(unittest.TestCase):
             for k in ("pane_id", "tab_id", "agent", "status", "focused",
                       "harness"):
                 self.assertIn(k, a)
-            self.assertNotIn("cwd", a)
+        # v0.3.1 cwd: the transcript's own record wins (cwd_source "session")
+        # even when Herdr reports a different pane cwd; a harness with no
+        # transcript falls back to the Herdr-reported pane cwd ("pane").
+        self.assertEqual(pi["cwd"], "/home/u/pi-project")
+        self.assertEqual(pi["cwd_source"], "session")
+        self.assertEqual(codex["cwd"], "/home/u/herdr-reported")
+        self.assertEqual(codex["cwd_source"], "pane")
+        self.assertIn("session_cwd", doc["capabilities"])
         # pi: real telemetry
         self.assertEqual(pi["harness"], "pi")
         self.assertEqual(pi["model"], "glm-test-5")
@@ -764,9 +774,10 @@ class SnapshotV3Wiring(unittest.TestCase):
                   "tool_started_at", "activity", "last_event", "trail",
                   "phase", "events", "children"):
             self.assertNotIn(k, codex)
-        # privacy across the whole wire line
-        for needle in ("SECRET", "/home/u", "cwd", "terminal_title",
-                       "agent_session"):
+        # privacy across the whole wire line: content-derived facts stay
+        # banned; the v0.3.1 cwd is the ONE directory fact (user-approved
+        # 2026-11-07) and its values are asserted exactly above.
+        for needle in ("SECRET", "terminal_title", "agent_session"):
             self.assertNotIn(needle, self.out.getvalue())
 
     def test_snapshot_survives_a_broken_telemetry_module(self):
@@ -902,7 +913,10 @@ class PiSameDirChildren(ChildBase):
         self.assertEqual(k["output_tokens"], 2)
         self.assertNotIn("async", k)             # sync child: key absent
         text = json.dumps(res)
-        for needle in ("SECRET-CHILD", "SECRET_CHILD_CWD", "/home/u"):
+        # v0.3.1: the PARENT's recorded cwd is disclosed (asserted in the
+        # cwd tests); the CHILD's cwd (SECRET_CHILD_CWD) and child content
+        # (SECRET-CHILD) still never reach the wire.
+        for needle in ("SECRET-CHILD", "SECRET_CHILD_CWD"):
             self.assertNotIn(needle, text)
 
     def test_unrelated_sibling_session_is_not_a_child(self):

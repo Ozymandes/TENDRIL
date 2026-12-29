@@ -93,6 +93,8 @@ class Base(unittest.TestCase):
             "@TNOW@": iso(NOW), "@TNOW2@": iso(NOW + 60),
             "@RESET@": str(int(NOW + 3600)),
             "@RESET2@": str(int(NOW + 8 * 86400)),
+            "@RESET_MS@": str(int(NOW + 3600) * 1000 + 499),
+            "@RESET2_MS@": str(int(NOW + 20 * 86400) * 1000 + 996),
             "@RESET_ISO@": iso(NOW + 3600),
             "@RESET2_ISO@": iso(NOW + 8 * 86400),
             "@STALE_ISO@": iso(NOW - 7 * 3600),
@@ -338,7 +340,10 @@ class TestTokenAccounting(Base):
         with open(CAP, encoding="utf-8") as f:
             doc = f.read().split('"""', 2)[1]
         self.assertIn("cache_read_input_tokens → cache_read", doc)
-        self.assertIn("input_tokens - cached_input_tokens", doc)
+        # v0.3.1: codex cache_write_input_tokens is mapped (it silently
+        # read 0 before); the docstring documents the NEW definition
+        self.assertIn("input_tokens − cached_input_tokens +", doc)
+        self.assertIn("output_tokens + cache_write_input_tokens", doc)
         self.assertIn("input + output + cacheWrite", doc)
         self.assertIn("CACHE READS", doc)
         self.assertIn("by_model_window_days", doc)
@@ -1128,7 +1133,7 @@ class TestNetwork(Base):
         auth = headers.get("authorization", "")
         self.assertTrue(auth.startswith("Bearer "))
         self.assertGreater(len(auth), 12)
-        self.assertEqual(rec["state"], "critical")     # 0.91 → 91.0
+        self.assertEqual(rec["state"], "critical")     # utilization 91.0 (percent scale)
         self.assertEqual(rec["source"], "claude_oauth")
         self.assertEqual(rec["plan"], "max")           # subscriptionType
         kinds = {w["kind"]: w for w in rec["windows"]}
@@ -1144,7 +1149,7 @@ class TestNetwork(Base):
         fake = fake_urllib(body=self.fixture("oauth_epoch.json"))
         with mock.patch.object(tc._OPENER, "open", fake):
             rec = self.prov("claude")
-        self.assertEqual(rec["state"], "exhausted")    # 99.5 ≥ 98
+        self.assertEqual(rec["state"], "exhausted")    # utilization 99.5 ≥ 98
         kinds = {w["kind"]: w for w in rec["windows"]}
         self.assertEqual(kinds["session"]["resets_at"], int(NOW + 3600))
 
@@ -1186,6 +1191,71 @@ class TestNetwork(Base):
         self.assertEqual(rec["state"], "pressure")
         no_leak(self, MARKER, json.dumps(rec), "wire record")
         no_leak(self, "decoy-user", json.dumps(rec), "wire record")
+
+    def test_oauth_small_utilization_is_a_percent_never_a_fraction(self):
+        # v0.3.3 EAGLE: live Claude reports utilization on a 0..100 scale
+        # (35.0 / 3.0 on 2026-11-12) - the old fraction heuristic showed a
+        # real 0.8 % as 80 %.
+        self._enabled_home()
+        fake = fake_urllib(body=self.fixture("oauth_small.json"))
+        with mock.patch.object(tc._OPENER, "open", fake):
+            rec = self.prov("claude")
+        kinds = {w["kind"]: w for w in rec["windows"]}
+        self.assertEqual(kinds["session"]["used_pct"], 0.8)
+        self.assertEqual(kinds["weekly"]["used_pct"], 3.0)
+        self.assertEqual(rec["state"], "ready")
+
+    def test_zai_live_shape_periods_come_from_unit_and_number(self):
+        # v0.3.3 EAGLE: the LIVE Z.AI payload (2026-11-12, values
+        # anonymized). TOKENS_LIMIT unit 3 x 5 is the 5-hour prompt window
+        # (it was shown as "weekly"); TIME_LIMIT unit 5 x 1 is the monthly
+        # tool-call allowance (it was shown as "session"). nextResetTime is
+        # epoch MILLISECONDS. Z.AI exposes no weekly window at all.
+        self._enabled_home("zai_quota", "pi")
+        fake = fake_urllib(body=self.fixture("zai_live.json"))
+        with mock.patch.object(tc._OPENER, "open", fake):
+            rec = self.prov("zai")
+        kinds = {w["kind"]: w for w in rec["windows"]}
+        self.assertEqual(sorted(kinds), ["monthly", "session"])
+        self.assertEqual(kinds["session"]["used_pct"], 15.0)
+        self.assertEqual(kinds["session"]["window_min"], 300)
+        self.assertEqual(kinds["session"]["resets_at"], int(NOW + 3600))
+        self.assertEqual(kinds["monthly"]["measure"], "tool_calls")
+        self.assertEqual((kinds["monthly"]["used"], kinds["monthly"]["limit"]), (33, 4000))
+        self.assertEqual(kinds["monthly"]["resets_at"], int(NOW + 20 * 86400))
+        self.assertNotIn("weekly", kinds)
+        self.assertEqual(rec["state"], "ready")   # tool calls never drive state
+
+    def test_zai_unknown_unit_is_an_honest_absence(self):
+        self._enabled_home("zai_quota", "pi")
+        body = self.fixture("zai_live.json").replace('"unit":3,', '"unit":9,')
+        fake = fake_urllib(body=body)
+        with mock.patch.object(tc._OPENER, "open", fake):
+            rec = self.prov("zai")
+        kinds = {w["kind"] for w in rec.get("windows") or []}
+        self.assertNotIn("session", kinds)
+        self.assertNotIn("weekly", kinds)
+
+    def test_codex_unstarted_window_has_no_countdown(self):
+        self._enabled_home("codex_wham", "codex")
+        body = ('{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,'
+                '"reset_after_seconds":18000},"secondary_window":{"used_percent":4,'
+                '"limit_window_seconds":604800,"reset_after_seconds":500000}},"plan_type":"plus"}')
+        fake = fake_urllib(body=body)
+        with mock.patch.object(tc._OPENER, "open", fake):
+            rec = self.prov("codex")
+        kinds = {w["kind"]: w for w in rec["windows"]}
+        self.assertIs(kinds["session"].get("started"), False)
+        self.assertNotIn("resets_at", kinds["session"])
+        self.assertEqual(kinds["session"]["window_min"], 300)
+        self.assertEqual(kinds["weekly"]["resets_at"], int(NOW + 500000))
+        self.assertNotIn("started", kinds["weekly"])
+
+    def test_a_passed_reset_is_never_a_live_window(self):
+        st = {"observed_at": NOW - 60, "net": True, "resets_at": NOW - 1, "used_pct": 90.0}
+        self.assertFalse(tc._window_trusted(st, NOW))
+        st["resets_at"] = NOW + 1
+        self.assertTrue(tc._window_trusted(st, NOW))
 
     def test_missing_credential_is_nocred_no_fetch(self):
         self.enable("claude_oauth")                   # no cred file at all
@@ -1448,6 +1518,69 @@ class TestBackgroundRefresh(Base):
         with mock.patch.object(tc._OPENER, "open", fake):
             self.assertTrue(tc.background_refresh(now=NOW, home=self.home))
         self.assertEqual(len(fake.calls), 1)       # released: next tick works
+
+    def test_explicit_refresh_fetches_once_and_keeps_the_interval(self):
+        self.seed(age=tc.NET_MIN_S + 1)
+        fake = fake_urllib(body=self.fixture("oauth_iso.json"))
+        with mock.patch.object(tc._OPENER, "open", fake):
+            sec = tc.refresh_section(now=NOW, home=self.home)
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual(sec["providers"][0]["source"], "claude_oauth")
+            tc.refresh_section(now=NOW + 30, home=self.home)
+            self.assertEqual(len(fake.calls), 1)   # 300 s interval still rules
+
+    def test_explicit_refresh_never_doubles_a_running_one(self):
+        self.seed(age=tc.NET_MIN_S + 1)
+        fake = fake_urllib(body=self.fixture("oauth_iso.json"))
+        with mock.patch.object(tc._OPENER, "open", fake):
+            tc.background_refresh(now=NOW, home=self.home)
+        self.assertEqual(len(fake.calls), 1)
+        before = tc._load_cache(self.cache)["section"]
+        lock = os.path.join(self.home, ".cache", "tendril",
+                            "capacity-refresh.lock")
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            with mock.patch.object(tc._OPENER, "open", fake):
+                sec = tc.refresh_section(now=NOW + 30, home=self.home)
+        finally:
+            os.close(fd)
+        self.assertEqual(len(fake.calls), 1)       # no second provider call
+        self.assertEqual(sec, before)              # last reading, own times
+
+    def test_scheduler_read_never_fetches_beside_a_refresh(self):
+        self.seed(age=tc.NET_MIN_S + 1)
+        lock = os.path.join(self.home, ".cache", "tendril",
+                            "capacity-refresh.lock")
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        fake = fake_urllib(body=self.fixture("oauth_iso.json"))
+        try:
+            with mock.patch.object(tc._OPENER, "open", fake):
+                tc.provider_state("claude", now=NOW, home=self.home,
+                                  cache_path=self.cache)
+            self.assertEqual(fake.calls, [])
+        finally:
+            os.close(fd)
+        with mock.patch.object(tc._OPENER, "open", fake):
+            tc.provider_state("claude", now=NOW, home=self.home,
+                              cache_path=self.cache)
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_failed_fetch_keeps_the_reading_and_its_timestamp(self):
+        self.seed(age=tc.NET_MIN_S + 1)
+        ok = fake_urllib(body=self.fixture("oauth_iso.json"))
+        with mock.patch.object(tc._OPENER, "open", ok):
+            good = tc.refresh_section(now=NOW, home=self.home)
+        bad = fake_urllib(code=500)
+        with mock.patch.object(tc._OPENER, "open", bad):
+            after = tc.refresh_section(now=NOW + tc.NET_MIN_S + 1,
+                                       home=self.home)
+        self.assertEqual(len(bad.calls), 1)
+        self.assertEqual(after["providers"][0]["observed_at"],
+                         good["providers"][0]["observed_at"])
+        self.assertEqual(after["providers"][0]["windows"],
+                         good["providers"][0]["windows"])
 
     def test_refresh_exception_never_propagates_and_releases_the_lock(self):
         self.seed()
@@ -1982,3 +2115,35 @@ class TestRemoteAgentsWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestKickRefresh(Base):
+    """v0.3.3 EAGLE D3: the snapshot poll starts the refresh the timer
+    no longer runs - detached, throttled, only when stale."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = os.path.join(self.home, ".cache", "tendril", "capacity.json")
+
+    def _cache(self, observed_at):
+        os.makedirs(os.path.dirname(self.cache), exist_ok=True)
+        with open(self.cache, "w") as f:
+            json.dump({"net": {"claude_oauth": {"observed_at": observed_at, "windows": []}}}, f)
+
+    def test_stale_spawns_once_then_throttles(self):
+        self.enable("claude_oauth")
+        self._cache(NOW - tc.KICK_STALE_AFTER_S - 1)
+        spawned = []
+        self.assertTrue(tc.kick_refresh(now=NOW, home=self.home, spawn=lambda: spawned.append(1)))
+        self.assertFalse(tc.kick_refresh(now=NOW + 5, home=self.home, spawn=lambda: spawned.append(1)))
+        self.assertTrue(tc.kick_refresh(now=NOW + tc.KICK_MIN_INTERVAL_S + 1, home=self.home,
+                                        spawn=lambda: spawned.append(1)))
+        self.assertEqual(len(spawned), 2)
+
+    def test_fresh_cache_never_spawns(self):
+        self.enable("claude_oauth")
+        self._cache(NOW - 30)
+        self.assertFalse(tc.kick_refresh(now=NOW, home=self.home, spawn=lambda: self.fail("spawned")))
+
+    def test_nothing_enabled_never_spawns(self):
+        self.assertFalse(tc.kick_refresh(now=NOW, home=self.home, spawn=lambda: self.fail("spawned")))

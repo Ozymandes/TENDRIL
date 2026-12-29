@@ -480,6 +480,8 @@ def watcher_row(marker, state):
         return "restarted"
     if marker == "started":
         return "running"
+    if str(state or "").startswith("no service manager"):
+        return "NO SERVICE MANAGER"
     return "running" if state == "running" else "NOT RUNNING"
 
 

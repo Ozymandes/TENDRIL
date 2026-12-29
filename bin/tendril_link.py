@@ -119,6 +119,9 @@ PAIRING_V3_MAX_LENGTH = 1024
 ENROLL_TOPIC_RE = re.compile(r"^tendril-enroll-[A-Za-z0-9_-]{16,48}$")
 ENROLL_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
 HOSTKEY_FP_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+PAIR_ADDRESS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}:[0-9]{1,5}\Z")
+PAIR_JUMP_RE = re.compile(
+    r"^[a-z_][a-z0-9_-]{0,31}@[A-Za-z0-9][A-Za-z0-9.-]{0,252}:[0-9]{1,5}\Z")
 
 
 class LinkError(ValueError):
@@ -286,10 +289,38 @@ def pairing_code_v2(host, ssh_target, user, ntfy_url=None, topic=None,
     return code
 
 
+def _route_keys(doc, hostkey_fp):
+    """The validated a/j/g of a routed v3 code (reject, never sanitize)."""
+    address, jump, jump_fp = doc.get("a"), doc.get("j"), doc.get("g")
+    if not isinstance(address, str) or not PAIR_ADDRESS_RE.match(address) \
+            or not 0 < int(address.rpartition(":")[2]) < 65536:
+        raise LinkError("pairing route address invalid")
+    if hostkey_fp is None:
+        raise LinkError("a routed pairing code needs the machine's key")
+    if (jump is None) != (jump_fp is None):
+        raise LinkError("a jump host and its key come together")
+    out = {"a": address}
+    if jump is not None:
+        if not isinstance(jump, str) or not PAIR_JUMP_RE.match(jump) \
+                or not 0 < int(jump.rpartition(":")[2]) < 65536:
+            raise LinkError("pairing jump host invalid")
+        if not isinstance(jump_fp, str) or not HOSTKEY_FP_RE.match(jump_fp):
+            raise LinkError("pairing jump host key invalid")
+        out["j"], out["g"] = jump, jump_fp
+    return out
+
+
 def pairing_code_v3(host, ssh_target, user, ntfy_url, topic, token=None,
-                    enroll_topic=None, enroll_secret=None, hostkey_fp=None):
+                    enroll_topic=None, enroll_secret=None, hostkey_fp=None,
+                    address=None, jump=None, jump_fp=None):
     """"pairing code v3" (v0.2.1): TENDRIL3:<base64url, no padding, of
-    compact sorted JSON {"v":3,"h","s","u","n","t"[,"k"],"e","x"[,"f"]}>.
+    compact sorted JSON {"v":3,"h","s","u","n","t"[,"k"],"e","x"[,"f"]
+    [,"a"[,"j","g"]]}>.
+    v0.3.3 route keys (`tendril pair <ssh-name>`): "a" is the machine's
+    host:port, "s" then only the name the phone keeps it under; "j" is the
+    jump host in front of it (user@host:port) and "g" that jump host's own
+    key. A routed code always carries "f". A phone without the feature
+    rejects the unknown keys: it never dials half a route.
     The v2 keys keep their grammar; e/x/f are validated here (reject,
     never sanitize). Raises LinkError on any invalid input."""
     host, ssh_target, user = _pair_identity(host, ssh_target, user)
@@ -311,6 +342,8 @@ def pairing_code_v3(host, ssh_target, user, ntfy_url, topic, token=None,
         if not HOSTKEY_FP_RE.match(hostkey_fp):
             raise LinkError("pairing host key fingerprint invalid")
         doc["f"] = hostkey_fp
+    if address or jump or jump_fp:
+        doc.update(_route_keys({"a": address, "j": jump, "g": jump_fp}, hostkey_fp))
     blob = json.dumps(doc, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=True)
     code = PAIRING_PREFIX_V3 + base64.urlsafe_b64encode(
@@ -323,7 +356,7 @@ def pairing_code_v3(host, ssh_target, user, ntfy_url, topic, token=None,
 
 # ---- pairing decode (strict, v1-v3; the Link decoder's twin) -------------
 
-_PAIRING_KEYS = ("v", "h", "s", "u", "n", "t", "k", "e", "x", "f")
+_PAIRING_KEYS = ("v", "h", "s", "u", "n", "t", "k", "e", "x", "f", "a", "j", "g")
 _PAIRING_B64_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -463,9 +496,9 @@ def decode_pairing(code):
     if not isinstance(user, str) or not PAIR_USER_RE.match(user):
         raise LinkError("pairing payload user invalid")
     out = {"v": version, "h": host, "s": target_, "u": user}
-    if version == 1 and any(k in doc for k in ("n", "t", "k", "e", "x", "f")):
+    if version == 1 and any(k in doc for k in ("n", "t", "k", "e", "x", "f", "a", "j", "g")):
         raise LinkError("pairing payload carries keys v1 does not know")
-    if version == 2 and any(k in doc for k in ("e", "x", "f")):
+    if version == 2 and any(k in doc for k in ("e", "x", "f", "a", "j", "g")):
         raise LinkError("pairing payload carries v3 keys under v2")
     if version == 3:
         if doc.get("n") is None or doc.get("t") is None:
@@ -480,6 +513,8 @@ def decode_pairing(code):
             if not isinstance(fp, str) or not HOSTKEY_FP_RE.match(fp):
                 raise LinkError("pairing payload host key fingerprint invalid")
             out["f"] = fp
+        if any(k in doc for k in ("a", "j", "g")):
+            out.update(_route_keys(doc, fp))
     if version in (2, 3):
         url, topic, token = doc.get("n"), doc.get("t"), doc.get("k")
         if (url is None) != (topic is None):

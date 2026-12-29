@@ -118,6 +118,10 @@ try:
 except ImportError:
     tendril_enroll = None
 try:
+    import tendril_route         # v0.3.3 `tendril pair <ssh-name>`
+except ImportError:
+    tendril_route = None
+try:
     import tendril_qr            # v0.2.1 built-in pairing QR (no qrencode needed)
 except ImportError:
     tendril_qr = None
@@ -312,7 +316,7 @@ def run(args, timeout=6):
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
-    except FileNotFoundError:
+    except OSError:
         return 127, "", "not found"
 
 
@@ -336,11 +340,16 @@ def find_key(obj, key):
 def snapshot():
     if not HERDR:
         return None                  # Herdr unavailable: callers treat as down
+    asked = time.time()
     rc, out, _ = run([HERDR, "api", "snapshot"], 8)
     if rc != 0:
         return None
     try:
-        return json.loads(out)["result"]["snapshot"]
+        snap = json.loads(out)["result"]["snapshot"]
+        if isinstance(snap, dict):
+            # local stamp for the scheduler (D-W51-01); never on the wire
+            snap["_taken_at"] = asked
+        return snap
     except (json.JSONDecodeError, KeyError, TypeError):
         return None
 
@@ -498,7 +507,7 @@ def render(rows, note="", selected=None):
         if cur:
             grouped.append(cur)
         return grouped
-    feet = foot_lines(["N New", "I Info", "R Refresh", "Q Quit", "L Link"])
+    feet = foot_lines(["N New", "I Info", "R Refresh", "Q Quit", "L Link", "H Help"])
 
     compact = len(rows) > 6
     # Paths yield when needed to keep the menu and prompt on screen, or when
@@ -633,12 +642,17 @@ def attach(row, pane=None):
         input(f"already inside Herdr — workspace '{row['label']}' focused. Enter...")
         return True
     _trace("attach-exec")
+    keys = _herdr_keys()
+    det = [_render_chord(c, keys)
+           for c in ((keys or {}).get("detach") or [_HERDR_DETACH, "alt+d"])
+           if c.lower() != "ctrl+home"]
+    det_label = " \u00b7 ".join(det) if det else "Alt+D"
     if _bridge_enabled():
-        print(f"{C_GRAY}attaching {row['label']} \u2014 detach: Ctrl+Home \u00b7 Alt+D \u00b7 Ctrl+B d - menu returns here{C_RESET}",
+        print(f"{C_GRAY}attaching {row['label']} \u2014 detach: Ctrl+Home \u00b7 {det_label} - menu returns here{C_RESET}",
               flush=True)
         _attach_session()
     else:
-        print(f"{C_GRAY}attaching {row['label']} \u2014 detach: Alt+D \u00b7 Ctrl+B then D fallback - menu returns here{C_RESET}",
+        print(f"{C_GRAY}attaching {row['label']} \u2014 detach: {det_label} (bridge off) - menu returns here{C_RESET}",
               flush=True)
         subprocess.run([HERDR, "session", "attach", SESSION], check=False)
     return True
@@ -649,25 +663,76 @@ def attach(row, pane=None):
 # transformForModifiers: KEYMOD_CTRL -> xterm modifier 5). Herdr's key grammar
 # has no Home key in any modifier combination, so `herdr session attach` runs
 # behind a transparent PTY bridge that rewrites exactly those six bytes to the
-# Alt+D detach (`ESC d`) Herdr already binds. Every other byte — including
-# plain Home (`ESC [ H`) — is forwarded unchanged. Herdr's config is untouched;
-# Alt+D and Ctrl+B d keep working. The host TTY bridge is enabled by default;
-# TENDRIL_DETACH_BRIDGE=0 turns it off.
+# detach key of THIS machine's Herdr. That key differs: where TENDRIL manages
+# Herdr's keys it is Alt+D (`ESC d`); a Herdr nobody configured, which is what
+# `./install --shared` leaves alone, knows only prefix q, and an Alt+D sent
+# there went to the agent instead. Alt+D itself is the detach TENDRIL names
+# everywhere, so there it is translated too, unless that Herdr uses it.
+# Every other byte — including plain Home (`ESC [ H`) — is forwarded
+# unchanged, and Herdr's config is untouched. The host TTY bridge is enabled
+# by default; TENDRIL_DETACH_BRIDGE=0 turns it off.
 _CTRL_HOME = b"\x1b[1;5H"
 _ALT_D = b"\x1bd"
+_HERDR_DETACH = "prefix+q"                      # Herdr's own default
+# How long a byte run that could still become Ctrl+Home is held. A key's bytes
+# arrive together; a lone Escape is the key itself, and it must reach the pane
+# whatever the screen is doing meanwhile.
+_HOLD_S = 0.03
 
 
-def _detach_translate(data):
-    """(tail, out): rewrite Ctrl+Home to the detach; hold a trailing byte
-    run that could still complete Ctrl+Home; forward all else unchanged."""
+def _chord_bytes(chord, prefix):
+    """What a terminal sends for one Herdr chord, or None where no terminal
+    without a key protocol of its own could send it."""
+    parts = chord.strip().lower().split("+")
+    if parts[0] == "prefix":
+        lead, rest = _chord_bytes(prefix, ""), _chord_bytes("+".join(parts[1:]), "")
+        return lead + rest if prefix and lead and rest else None
+    *mods, key = parts
+    key = {"space": " ", "esc": "\x1b", "tab": "\t", "enter": "\r", "minus": "-",
+           "comma": ",", "ampersand": "&", "backtick": "`"}.get(key, key)
+    if len(key) != 1 or not key.isascii() or set(mods) - {"ctrl", "alt", "shift"}:
+        return None
+    if "shift" in mods:
+        if not key.isalpha():
+            return None
+        key = key.upper()
+    code = key.encode("ascii")
+    if "ctrl" in mods:
+        if "shift" in mods or not (key.isalpha() or key in " [\\]^_"):
+            return None                       # no control byte of its own
+        code = b"\0" if key == " " else bytes([ord(key.upper()) & 0x1f])
+    return b"\x1b" + code if "alt" in mods else code
+
+
+def _detach_keys(keys=None):
+    """(what Ctrl+Home becomes, whether a typed Alt+D becomes it too)."""
+    keys = _herdr_keys() if keys is None else keys
+    prefix = keys.get("__prefix") or "ctrl+b"
+    chords = [c.strip().lower() for c in keys.get("detach") or [_HERDR_DETACH]]
+    if "alt+d" in chords:
+        return _ALT_D, False
+    sends = next((b for b in (_chord_bytes(c, prefix) for c in chords) if b), None)
+    if sends is None:
+        return _ALT_D, False                  # nothing better is known
+    taken = any(c.strip().lower() == "alt+d" for a, v in keys.items()
+                if isinstance(v, list) for c in v)
+    return sends, not taken
+
+
+def _detach_translate(data, detach=_ALT_D, alt_d=False):
+    """(tail, out): rewrite Ctrl+Home, and with alt_d a typed Alt+D, to the
+    detach; hold a trailing byte run that could still complete Ctrl+Home;
+    forward all else unchanged."""
     out = bytearray()
     while True:
-        i = data.find(_CTRL_HOME)
-        if i < 0:
+        at = [(i, k) for k in ((_CTRL_HOME, _ALT_D) if alt_d else (_CTRL_HOME,))
+              for i in (data.find(k),) if i >= 0]
+        if not at:
             break
+        i, k = min(at)
         out += data[:i]
-        out += _ALT_D
-        data = data[i + len(_CTRL_HOME):]
+        out += detach
+        data = data[i + len(k):]
     hold = 0
     for k in range(min(len(data), len(_CTRL_HOME) - 1), 0, -1):
         if _CTRL_HOME.startswith(data[-k:]):
@@ -758,22 +823,28 @@ def _attach_session():
     tty.setraw(fd)
     tail = b""
     out_tail = b""
+    tail_at = out_at = 0.0
     termux = _termux_client()
+    detach = _detach_keys()
     reaped = False
     try:
         while True:
-            r, _, _ = select.select([fd, master], [], [], 1.0)
-            if not r and tail:    # a cancelled combo must not hold bytes forever
+            r, _, _ = select.select([fd, master], [], [], _HOLD_S if tail or out_tail else 1.0)
+            # Held bytes go on by the clock, not by silence: an agent that draws
+            # its spinner all the time used to keep Escape from its own pane.
+            now = time.monotonic()
+            if tail and fd not in r and now - tail_at >= _HOLD_S:
                 _write_all(master, tail)
                 tail = b""
-            if not r and out_tail:
+            if out_tail and master not in r and now - out_at >= _HOLD_S:
                 _write_all(out_fd, out_tail)
                 out_tail = b""
             if fd in r:
                 data = os.read(fd, 4096)
                 if not data:
                     break
-                tail, out = _detach_translate(tail + data)
+                tail, out = _detach_translate(tail + data, *detach)
+                tail_at = time.monotonic()
                 if out:
                     _write_all(master, out)
             if master in r:
@@ -785,6 +856,7 @@ def _attach_session():
                     break
                 if termux:
                     out_tail, data = _mouse_compat_translate(out_tail + data)
+                    out_at = time.monotonic()
                 _write_all(out_fd, data)
             done, _ = os.waitpid(pid, os.WNOHANG)
             if done == pid:
@@ -1135,7 +1207,7 @@ def _read_tty_action(fd):
                 sys.stdout.flush()
             continue
         if key == "?" or (isinstance(key, str) and len(key) == 1
-                           and key.lower() in ("l", "n", "i", "r", "q")):
+                           and key.lower() in ("l", "n", "i", "r", "q", "h")):
             return "line", key
         if isinstance(key, str) and len(key) == 1 and key.isprintable():
             text += key
@@ -1189,6 +1261,7 @@ def digit_rows(text=None):
         "herdr", "config.toml")
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "herdr-bindings.py")
+    prefix_label = _herdr_prefix_label()
     try:
         if text is None:
             with open(path, encoding="utf-8") as f:
@@ -1199,72 +1272,371 @@ def digit_rows(text=None):
         loader.exec_module(mod)
         pairs = mod.describe_digits(text)
     except FileNotFoundError:
-        pairs = [("Ctrl+B 1..9", "switch tab")] if os.path.isfile(helper) else []
+        pairs = [(prefix_label + " 1..9", "switch tab")] if os.path.isfile(helper) else []
     except Exception:
         pairs = []
     if not pairs:
-        return [("Ctrl+B 1..9", "jump (see Herdr config)")]
-    return [(keys, _DIGIT_WORDS.get(does, does)) for keys, does in pairs
-            if does != "unbound"]
+        return [(prefix_label + " 1..9", "jump (see Herdr config)")]
+    out = []
+    for keys_, does in pairs:
+        if does == "unbound":
+            continue
+        if prefix_label != "Ctrl+B":
+            keys_ = keys_.replace("Ctrl+B", prefix_label)
+        out.append((keys_, _DIGIT_WORDS.get(does, does)))
+    return out
+
+
+def _herdr_config_path():
+    """The Herdr config the help describes (same file herdr itself reads)."""
+    return os.environ.get("HERDR_CONFIG_PATH") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+        "herdr", "config.toml")
+
+
+def _toml_strip_comment(line):
+    """Drop a TOML `#` comment outside quoted strings on one line."""
+    out = []
+    quote = None
+    esc = False
+    for ch in line:
+        if quote == '"':
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+        elif ch == "#":
+            break
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _toml_string(token):
+    """One quoted TOML string -> str, else None."""
+    token = token.strip()
+    if len(token) < 2:
+        return None
+    if token[0] == "'" and token[-1] == "'":
+        body = token[1:-1]
+        return body if "'" not in body else None
+    if token[0] == '"' and token[-1] == '"':
+        try:
+            value = json.loads(token)
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, str) else None
+    return None
+
+
+def _toml_array_incomplete(text):
+    """True while a `[...]` array has an open bracket or string."""
+    depth = 0
+    quote = None
+    esc = False
+    for ch in text:
+        if quote == '"':
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+    return quote is not None or depth > 0
+
+
+def _toml_split_array(body):
+    """Split array contents on top-level commas (strings respected)."""
+    items, cur = [], []
+    quote = None
+    esc = False
+    depth = 0
+    for ch in body:
+        if quote == '"':
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            cur.append(ch)
+            if ch == "'":
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+            cur.append(ch)
+        elif ch == "[":
+            depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if quote is not None or depth != 0:
+        return None
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _toml_value(text):
+    """Only the TOML shapes Herdr keys use: quoted strings/string arrays."""
+    text = text.strip()
+    if text.startswith("["):
+        if not text.endswith("]"):
+            return None
+        parts = _toml_split_array(text[1:-1])
+        if parts is None:
+            return None
+        return [v for v in (_toml_string(p) for p in parts)
+                if v is not None]
+    return _toml_string(text)
+
+
+def _parse_herdr_keys_toml(text):
+    """Fallback `[keys]` reader for Python 3.10/3.9 (no tomllib).
+
+    Only the flat `[keys]` table's string/string-array entries are read,
+    which is all `_herdr_keys` consumes. Unsupported or malformed entries
+    are skipped; never raises.
+    """
+    keys = {}
+    in_keys = False
+    pending = None
+    buf = ""
+    for raw_line in text.splitlines():
+        line = _toml_strip_comment(raw_line).strip()
+        if pending is not None:
+            if line:
+                buf += " " + line
+            if not _toml_array_incomplete(buf):
+                value = _toml_value(buf)
+                if value is not None:
+                    keys[pending] = value
+                pending = None
+                buf = ""
+            continue
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_keys = line[1:-1].strip() == "keys"
+            continue
+        if not in_keys or "=" not in line:
+            continue
+        name, _, value_text = line.partition("=")
+        name = name.strip()
+        if name[:1] in ('"', "'"):
+            name = _toml_string(name)
+        if not name or any(ch.isspace() for ch in name):
+            continue
+        value_text = value_text.strip()
+        if value_text.startswith("[") and _toml_array_incomplete(value_text):
+            pending = name
+            buf = value_text
+            continue
+        value = _toml_value(value_text)
+        if value is not None:
+            keys[name] = value
+    return keys
+
+
+def _herdr_keys(path=None):
+    """The user's EFFECTIVE Herdr chords, action -> [chord, ...].
+
+    Read from the real config.toml — never invented, never assumed. The
+    prefix chord renders through the config's own `prefix` value (a
+    ctrl+space prefix must say Ctrl+Space, never Ctrl+B). Values may be a
+    string or a list; `alt+1..9` stays a display range. Total: any read or
+    parse problem yields {} and the help renders only what is certain —
+    a broken config can never crash the menu or advertise phantom keys.
+    Python 3.10/3.9 have no tomllib; a small stdlib fallback reads only
+    the `[keys]` table so behaviour matches the 3.11+ fast path.
+    """
+    path = path or _herdr_config_path()
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        try:
+            import tomllib
+        except ImportError:
+            keys = _parse_herdr_keys_toml(raw.decode("utf-8", "replace"))
+        else:
+            doc = tomllib.loads(raw.decode("utf-8"))
+            keys = doc.get("keys") if isinstance(doc, dict) else None
+        if not isinstance(keys, dict):
+            keys = {}
+        prefix = keys.get("prefix")
+        if not isinstance(prefix, str) or not prefix:
+            prefix = "ctrl+b"
+        out = {}
+        for action, value in keys.items():
+            if not isinstance(action, str) or action in ("prefix", "indexed"):
+                continue
+            values = value if isinstance(value, list) else [value]
+            chords = [v for v in values if isinstance(v, str) and v]
+            if chords:
+                out[action] = chords
+        out["__prefix"] = prefix
+        return out
+    except Exception:
+        return {}
+
+
+def _herdr_prefix_label(keys=None):
+    """'Ctrl+B' / 'Ctrl+Space' / ... — the config's prefix, display form."""
+    keys = keys if keys is not None else _herdr_keys()
+    prefix = (keys or {}).get("__prefix") or "ctrl+b"
+    words = []
+    for part in prefix.split("+"):
+        words.append({"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift",
+                      "space": "Space", "esc": "Esc"}.get(part, part.capitalize()))
+    return "+".join(words)
+
+
+def _render_chord(chord, keys=None):
+    """'prefix+c' -> 'Ctrl+Space c' (prefix rendered from the config);
+    'alt+d' -> 'Alt+D'; a bare key renders capitalized."""
+    keys = keys if keys is not None else _herdr_keys()
+    label = _herdr_prefix_label(keys)
+    named = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "space": "Space",
+             "esc": "Esc", "enter": "Enter", "left": "\u2190", "right": "\u2192",
+             "up": "\u2191", "down": "\u2193", "home": "Home", "tab": "Tab"}
+    parts = [p for p in chord.strip().split("+") if p]
+    words = [named.get(p.lower(), p) for p in parts]
+    if words and words[0] == "prefix":
+        # prefix action keys keep the config's case — shift changes the
+        # action (prefix+c = new tab, prefix+shift+c = new workspace)
+        return label + " " + "+".join(words[1:])
+    if len(words) >= 2 and words[-2] in ("Alt", "Ctrl") and len(words[-1]) == 1:
+        words[-1] = words[-1].upper()      # Alt+D / Ctrl+], the universal form
+    return "+".join(words)
 
 
 def help_screen():
-    """Mobile key reference. Bindings mirror ~/.config/herdr/config.toml."""
+    """Mobile key reference — the H Help overlay (? opens the same page).
+
+    Bindings mirror ~/.config/herdr/config.toml where they can: the digit
+    chords come from the user's real config (digit_rows), everything else is
+    what the selector and Herdr's defaults actually do. One fact per row,
+    sections in menu-first order (TENDRIL MENU vs INSIDE A SESSION), and a
+    dependency label where a combo needs a given terminal (desktop-only Alt
+    chords, the Ctrl+Home bridge). Esc or Q — any key — closes a page, and
+    the menu redraws exactly as it was: selection, note and rows untouched.
+    """
     w = max(34, min(shutil.get_terminal_size(fallback=(48, 24)).columns, 48))
     inner = w - 2
 
     def fit(s, n):
         return s if len(s) <= n else s[: max(1, n - 1)] + "\u2026"
 
-    rows = [
+    keys = _herdr_keys()
+    prefix_label = _herdr_prefix_label(keys)
+
+    def chords(action, fallback=None):
+        got = (keys or {}).get(action)
+        return got if got else (fallback or [])
+
+    def row(action, desc, fallback=None):
+        """ONE ROW PER CHORD (the key column must never truncate an
+        alternative away), Alt forms first — on Android they are the
+        one-step, sticky-modifier path."""
+        got = chords(action, fallback)
+        if not got:
+            return None
+        ordered = sorted(got, key=lambda c: (not c.lower().startswith("alt+"), c))
+        return [(_render_chord(c, keys), desc) for c in ordered]
+
+    menu_rows = [
         ("N", "new shell in cwd"),
         ("I", "host/workspace info"),
-        ("?", "show this help"),
+        ("H or ?", "show this help"),
         ("R", "refresh workspaces"),
         ("Q", "quit selector"),
         ("L", "open Link app on the phone"),
         ("number + Enter", "attach workspace"),
         ("up/down + Enter", "select and attach"),
-        ("Alt+D", "detach to selector"),
-        ("Ctrl+B d", "detach fallback"),
-        ("Ctrl+Home", "detach (host bridge)"),
-    ] + digit_rows() + [
-        ("Ctrl+B w", "workspace picker"),
-        ("Ctrl+B n/p", "next / previous tab"),
-        ("Alt+\u2190/\u2192", "previous / next tab"),
-        ("Alt+\u2193", "next workspace (desktop)"),
-        ("Alt+Enter", "split pane horizontal"),
-        ("Alt+Shift+Enter", "split pane vertical"),
-        ("Alt+Esc", "close pane"),
-        ("Ctrl+B c", "new tab"),
-        ("Ctrl+B shift+T", "rename tab"),
-        ("Ctrl+B shift+X", "close tab"),
-        ("Ctrl+B ?", "native Herdr help"),
+        ("Esc or Q here", "closes Help, menu intact"),
     ]
-    kcol = 18
-    dbudget = inner - 4 - kcol
+
+    # The session view the MENU opens is Herdr's ATTACH MIRROR (verified:
+    # only its detach chords respond there). Tabs, panes and workspaces are
+    # driven in the FULL client — `herdr` typed in Termux — where every
+    # chord below is read from this host's config.toml.
+    # The mirror's detach chords, from the config (prefix rendered through
+    # it) plus the launcher-side Ctrl+Home bridge. Verified in herdr 0.9.3:
+    # the mirror answers ONLY these — every tab/pane/workspace chord is
+    # inert here, which is exactly why they get their own section below.
+    mirror_rows = []
+    for c in chords("detach"):
+        if c.lower() == "ctrl+home":
+            continue                     # the bridge row below owns it
+        mirror_rows.append((_render_chord(c, keys), "detach to selector"))
+    if _bridge_enabled() and _detach_keys(keys)[1]:
+        mirror_rows.append(("Alt+D", "detach (host bridge)"))
+    mirror_rows.append(("Ctrl+Home", "detach (host bridge)"))
+    full_rows = []
+    spec = [
+        ("new_tab", "new tab"),
+        ("rename_tab", "rename tab"),
+        ("close_tab", "close tab"),
+        ("switch_tab", "switch to tab 1..9"),
+        ("previous_tab", "previous tab"),
+        ("next_tab", "next tab"),
+        ("previous_workspace", "previous workspace"),
+        ("next_workspace", "next workspace"),
+        ("new_workspace", "new workspace"),
+        ("rename_workspace", "rename workspace"),
+        ("split_horizontal", "split pane horizontal"),
+        ("split_vertical", "split pane vertical"),
+        ("close_pane", "close pane"),
+        ("rename_pane", "rename pane"),
+        ("help", "native Herdr help"),
+        ("detach", "detach to selector"),
+    ]
+    for action, desc in spec:
+        for r in (row(action, desc) or []):
+            full_rows.append(r)
+    if not full_rows:
+        full_rows = [("run herdr", "no Herdr config found — defaults apply")]
+
+    herdr_rows = herdr_rows_note = None  # shape kept for the sections below
     if terminal_name() == "blink":           # no on-screen Home key there:
-        rows = [r for r in rows if r[0] != "Ctrl+Home"]   # unproducible combo
-    out = [f"{C_LIME}\u250c{line(inner)}\u2510{C_RESET}"]
-    t = " HERDR // MOBILE KEYS"
-    out.append(f"{C_LIME}\u2502{C_RESET}"
-               + f"{C_WHITE}{fit(t, inner)}{C_RESET}"
-               + " " * max(0, inner - len(t))
-               + f"{C_LIME}\u2502{C_RESET}")
-    out.append(f"{C_LIME}\u251c{line(inner)}\u2524{C_RESET}")
-    for key, desc in rows:
-        kfit = fit(key, kcol).ljust(kcol)
-        dfit = fit(desc, dbudget)
-        body = f" {C_LIME}{kfit}{C_RESET}{C_GRAY}{dfit}{C_RESET}"
-        padn = max(0, inner - 2 - len(kfit) - len(dfit))
-        out.append(f"{C_LIME}\u2502{C_RESET}" + body + " " * padn
-                   + f" {C_LIME}\u2502{C_RESET}")
-    out.append(f"{C_LIME}\u251c{line(inner)}\u2524{C_RESET}")
+        mirror_rows = [r for r in mirror_rows if r[0] != "Ctrl+Home"]   # unproducible
     notes = ["Menu letters: no Enter needed.",
-             "Alt+arrows: desktop only.",
-             "Alt+Up: reserved for Pi.",
-             "Phone: Ctrl+B; ALT+digit.",
-             "Alt+D or Ctrl+B then D detaches.",
+             "Termux: ALT/CTRL are sticky — tap the",
+             "  modifier once, then the key.",
+             "prefix = " + prefix_label + ": tap it, release,",
+             "  then the action key (full client).",
+             "The menu's session view responds ONLY",
+             "  to detach; run `herdr` for the rest.",
+             "Ctrl+1..9: desktop-first (needs key",
+             "  reporting some keyboards lack).",
              "Detach keeps workspaces and agents."]
     if terminal_name() == "blink":       # no on-screen Home key in Blink:
         notes[0:0] = ["Blink: no Home key on screen;",   # unproducible combo
@@ -1272,18 +1644,50 @@ def help_screen():
                       "TENDRIL_TERMINAL=blink selects",
                       "these hints."]
     else:
-        notes[1:1] = ["Ctrl+Home bridge: default on.",
+        notes[5:5] = ["Ctrl+Home bridge: default on.",
                       "Mac: Fn+Ctrl+Left = Ctrl+Home.",   # stock Terminal/iTerm2
-                      "No Home key? Ctrl+B then D.",      # send neither combo
+                      "No Home key? Use Alt+D, or the",
+                      "  detach prefix chord above.",
                       "Disable on host with:",
                       "TENDRIL_DETACH_BRIDGE=0",
                       "(false/no/off/empty also disable)."]
-    for note in notes:
-        nfit = fit(note, inner - 2)
-        out.append(f"{C_LIME}\u2502{C_RESET} {C_GRAY}{nfit}{C_RESET}"
-                   + " " * max(0, inner - 1 - len(nfit))
-                   + f"{C_LIME}\u2502{C_RESET}")
-    out.append(f"{C_LIME}\u2514{line(inner)}\u2518{C_RESET}")
+    sections = [
+        ("TENDRIL MENU", menu_rows, []),
+        ("TENDRIL ATTACH VIEW (THE MENU OPENS HERDR)", mirror_rows, []),
+        ("HERDR FULL CLIENT (RUN: herdr)", full_rows, []),
+        ("TERMUX PRESS MECHANICS & NOTES", [], notes),
+    ]
+
+    kcol = 18
+    dbudget = inner - 4 - kcol
+    out = [f"{C_LIME}\u250c{line(inner)}\u2510{C_RESET}"]
+    t = " TENDRIL // KEYS"
+    out.append(f"{C_LIME}\u2502{C_RESET}"
+               + f"{C_WHITE}{fit(t, inner)}{C_RESET}"
+               + " " * max(0, inner - len(t))
+               + f"{C_LIME}\u2502{C_RESET}")
+    out.append(f"{C_LIME}\u251c{line(inner)}\u2524{C_RESET}")
+    for header, rows, section_notes in sections:
+        if header:
+            hfit = fit(" " + header, inner - 2)
+            out.append(f"{C_LIME}\u2502{C_RESET}"
+                       + f"{C_LIME}{hfit}{C_RESET}"
+                       + " " * max(0, inner - len(hfit))
+                       + f"{C_LIME}\u2502{C_RESET}")
+        for key, desc in rows:
+            kfit = fit(key, kcol).ljust(kcol)
+            dfit = fit(desc, dbudget)
+            body = f" {C_LIME}{kfit}{C_RESET} {C_GRAY}{dfit}{C_RESET}"
+            padn = max(0, inner - 3 - len(kfit) - len(dfit))
+            out.append(f"{C_LIME}\u2502{C_RESET}" + body + " " * padn
+                       + f" {C_LIME}\u2502{C_RESET}")
+        for note in section_notes:
+            nfit = fit(note, inner - 2)
+            out.append(f"{C_LIME}\u2502{C_RESET} {C_GRAY}{nfit}{C_RESET}"
+                       + " " * max(0, inner - 1 - len(nfit))
+                       + f"{C_LIME}\u2502{C_RESET}")
+        out.append(f"{C_LIME}\u251c{line(inner)}\u2524{C_RESET}")
+    out[-1] = f"{C_LIME}\u2514{line(inner)}\u2518{C_RESET}"
     # Keep the complete reference readable with the phone keyboard open.
     # Reserve three header rows, a bottom border, and one prompt row.
     page_size = max(1, shutil.get_terminal_size(fallback=(48, 24)).lines - 5)
@@ -1327,8 +1731,12 @@ def info():
     env_ok = os.path.isfile(os.path.expanduser("~/.config/remote-agents/notify.env"))
     push = f"{C_TEAL}ACTIVE{C_RESET}" if env_ok else f"{C_GRAY}NOT CONFIGURED{C_RESET}"
     svc = tendril_host.backend(run) if tendril_host else None
-    running = bool(svc) and svc.status() == "running"
-    watch = f"{C_TEAL}RUNNING{C_RESET}" if running else f"{C_GRAY}STOPPED{C_RESET}"
+    if svc is None:
+        watch = f"{C_GRAY}NO MANAGER{C_RESET}"
+    elif svc.status() == "running":
+        watch = f"{C_TEAL}RUNNING{C_RESET}"
+    else:
+        watch = f"{C_GRAY}STOPPED{C_RESET}"
     print(f"{C_GRAY}Push       {push}{C_RESET}   {C_GRAY}Watcher    {watch}{C_RESET}")
     print(f"{C_GRAY}press any key to continue...{C_RESET}", end="", flush=True)
     wait_for_key()
@@ -1422,7 +1830,7 @@ def menu_loop(rows, tty_mode=False, fd=None, note="", preferred_id=None):
             preferred_id = new_workspace(rows, selected) or preferred_id
         elif raw.lower() == "i":
             info()
-        elif raw == "?":
+        elif raw.lower() == "h" or raw == "?":
             help_screen()
         else:
             note = f"unknown: {raw}"
@@ -1448,15 +1856,27 @@ LINK_OPEN_EXIT = 75
 
 # The phone launcher's per-launch nonce: 16..32 lowercase hex, exported to
 # the selector as TENDRIL_LINK_NONCE and echoed back by the consume verb.
-LINK_NONCE_RE = re.compile(r"^[0-9a-f]{16,32}$")
+LINK_NONCE_RE = re.compile(r"[0-9a-f]{16,32}")
 # A request nobody consumed (phone lost the network mid-session) is swept
 # after this long; it can never be read by another launch anyway (nonce).
 LINK_REQUEST_TTL_S = 3600
+
+# Entry-outcome records (v0.3.3 EAGLE C+B host-only): keyed by a separate
+# per-launch 32-hex (>=128-bit) launcher nonce, written by the remote shell
+# inside MOSH_CMD for EVERY mosh entry attempt, consumed once by the same
+# --link-open-request round trip (additive second argument).
+ENTRY_NONCE_RE = re.compile(r"[0-9a-f]{32}")
+ENTRY_OUTCOME_TTL_S = 600
 
 
 def _link_request_dir():
     return os.path.join(os.path.expanduser("~"), ".local", "state",
                         "tendril", "link-open")
+
+
+def _entry_outcome_dir():
+    return os.path.join(os.path.expanduser("~"), ".local", "state",
+                        "tendril", "entry-outcome")
 
 
 def _request_link_open(nonce=None):
@@ -1468,7 +1888,7 @@ def _request_link_open(nonce=None):
     still tells the user the way). Returns True when written."""
     if nonce is None:
         nonce = os.environ.get("TENDRIL_LINK_NONCE", "")
-    if not LINK_NONCE_RE.match(nonce or ""):
+    if not LINK_NONCE_RE.fullmatch(nonce or ""):
         return False
     d = _link_request_dir()
     try:
@@ -1499,27 +1919,99 @@ def _sweep_link_requests(now=None):
             pass
 
 
-def _link_open_request(nonce=None):
+def _sweep_entry_outcomes(now=None):
+    """Remove unconsumed entry-outcome records older than the TTL."""
+    now = time.time() if now is None else now
+    d = _entry_outcome_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(d, name)
+        try:
+            if now - os.path.getmtime(path) > ENTRY_OUTCOME_TTL_S:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _consume_entry_outcome(nonce):
+    """Atomically consume THIS launch's entry-outcome record: claim it by
+    rename, read it, remove the claim; return the recorded exit status (int)
+    or None when absent/expired/unreadable/malformed (fail closed)."""
+    _sweep_entry_outcomes()
+    if not ENTRY_NONCE_RE.fullmatch(nonce or ""):
+        return None
+    d = _entry_outcome_dir()
+    path = os.path.join(d, nonce)
+    claim = os.path.join(d, ".%s.claim.%d" % (nonce, os.getpid()))
+    try:
+        os.replace(path, claim)
+    except OSError:
+        return None
+    try:
+        with open(claim) as fh:
+            content = fh.read(512)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.remove(claim)
+        except OSError:
+            pass
+    version = None
+    raw_rc = None
+    for line in content.splitlines():
+        if line.startswith("outcome_v="):
+            version = line.split("=", 1)[1]
+        elif line.startswith("entry_rc="):
+            raw_rc = line.split("=", 1)[1]
+    if version != "1" or raw_rc is None:
+        return None
+    if not re.fullmatch(r"(0|[1-9][0-9]{0,2})", raw_rc):
+        return None
+    rc = int(raw_rc)
+    if rc > 255:
+        return None
+    return rc
+
+
+def _link_open_request(nonce=None, outcome_nonce=None):
     """`--link-open-request <nonce>` — consume-and-report the selector's L
     request for ONE launch (phone launcher, after the interactive session
     ends): prints `open` exactly when that launch's request exists and
     removes it — consume-once — prints nothing otherwise; always exit 0.
-    A missing or malformed nonce answers nothing."""
+    A missing or malformed nonce answers nothing.
+
+    Additive v0.3.3 EAGLE entry-outcome extension: when the new launcher
+    passes a second (outcome) nonce, also consume that launch's mosh
+    entry-outcome record and append `outcome_v=1` plus `entry_rc=<n>` or
+    `entry_rc=absent`. One-argument calls keep the original response
+    byte-identical (old launchers); an old host ignores the extra arg."""
     _sweep_link_requests()
-    if not LINK_NONCE_RE.match(nonce or ""):
-        return 0
-    flag = os.path.join(_link_request_dir(), nonce)
-    try:
-        with open(flag) as fh:
-            content = fh.read().strip()
-    except OSError:
-        return 0
-    try:
-        os.remove(flag)
-    except OSError:
-        pass
-    if content == "open":
-        print("open")
+    _sweep_entry_outcomes()
+    if LINK_NONCE_RE.fullmatch(nonce or ""):
+        flag = os.path.join(_link_request_dir(), nonce)
+        try:
+            with open(flag) as fh:
+                content = fh.read().strip()
+        except OSError:
+            content = None
+        if content is not None:
+            try:
+                os.remove(flag)
+            except OSError:
+                pass
+            if content == "open":
+                print("open")
+    if outcome_nonce is not None:
+        rc = _consume_entry_outcome(outcome_nonce)
+        print("outcome_v=1")
+        if rc is None:
+            print("entry_rc=absent")
+        else:
+            print("entry_rc=%d" % rc)
     return 0
 _RANK_NAME = {rank: name for name, rank in RANK.items()}
 STALE_NOTE = "That agent session has ended — choose another."
@@ -1641,9 +2133,15 @@ def _snapshot_agent(a, tele=None):
     """One LIVE MAP agent row: the five schema-v1 contract fields plus the
     `harness` tag and, when tendril_telemetry could derive them, the
     telemetry keys (v2 facts plus v3 phase/events/children — children carry
-    only ids, types, statuses and token/cost numbers). Never cwd, terminal
-    titles or agent_session; telemetry carries only tool names and sanitized
-    file basenames inside `activity`, never transcript content."""
+    only ids, types, statuses and token/cost numbers).
+    v0.3.1 (user-approved 2026-11-07): each session ALSO carries its own
+    working directory — `cwd` + `cwd_source:"session"` when the agent's
+    transcript recorded one (telemetry read it under the usual safety gate;
+    re-validated here at the wire boundary), else nothing yet — the pane
+    fallback (cwd_source:"pane") is applied in _snapshot_doc where the
+    herdr payload is at hand. Still NEVER terminal titles, never
+    agent_session; telemetry carries only tool names and sanitized file
+    basenames inside `activity`, never transcript content."""
     st = a.get("agent_status")
     tab = a.get("tab_id")
     agent = a.get("agent") or "agent"
@@ -1659,6 +2157,28 @@ def _snapshot_agent(a, tele=None):
     out["prompt_ready"] = _prompt_ready(out["status"], harness)
     if tele:
         out.update(tele)
+    # v0.3.1: re-validate the telemetry-derived cwd at the wire boundary —
+    # whatever fails wire_cwd is dropped here, whatever passes is authored
+    # as the "session" source. remote-agents never widens this.
+    if tendril_telemetry is not None and "cwd" in out:
+        cw = tendril_telemetry.wire_cwd(out.get("cwd"))
+        if cw:
+            out["cwd"] = cw
+            out["cwd_source"] = "session"
+        else:
+            out.pop("cwd", None)
+    return out
+
+
+def _pane_cwd_map(snap):
+    """pane_id -> cwd from the herdr payload's panes[] (v0.3.1 pane-source
+    fallback for the per-session cwd). foreground_cwd is deliberately NOT
+    taken: it follows whatever process is foreground, not the agent."""
+    out = {}
+    for p in (snap or {}).get("panes", []):
+        if isinstance(p, dict) and p.get("pane_id") \
+                and isinstance(p.get("cwd"), str):
+            out[p["pane_id"]] = p["cwd"]
     return out
 
 
@@ -1691,6 +2211,11 @@ def _optional_sections(snap=None, provider_hints=None):
         import tendril_capacity
         take("capacity", tendril_capacity.snapshot_section(
             budget_s=1.0, discovered=provider_hints or []))
+        # v0.3.3 EAGLE D3: the poll that READS stale windows also starts
+        # (detached, throttled) the refresh that fixes them - the snapshot
+        # itself never waits on the network
+        if hasattr(tendril_capacity, "kick_refresh"):
+            tendril_capacity.kick_refresh()
     except Exception:
         pass
     try:
@@ -1701,6 +2226,11 @@ def _optional_sections(snap=None, provider_hints=None):
     try:
         import tendril_health
         take("health", tendril_health.snapshot_section())
+    except Exception:
+        pass
+    try:
+        import tendril_usage
+        take("usage", tendril_usage.snapshot_section(snap=snap))
     except Exception:
         pass
     return extra, caps
@@ -1732,14 +2262,45 @@ def _enforce_doc_cap(doc):
             break
         for a in victims:
             a["events"].pop(0)           # oldest of a newest-last list
+    # usage attribution (v0.3.1) is the LEAST essential section: sessions
+    # first, then projects, then the day series, then what remains of it —
+    # all before schedule/capacity/health and any per-agent telemetry.
+    usage = doc.get("usage")
+    if isinstance(usage, dict):
+        for key in ("sessions", "projects", "days"):
+            if _doc_bytes(doc) <= _SNAPSHOT_MAX_BYTES:
+                break
+            usage.pop(key, None)
+        if not usage:
+            doc.pop("usage", None)          # nothing left to label
+    if _doc_bytes(doc) <= _SNAPSHOT_MAX_BYTES:
+        return
+    doc.pop("usage", None)
     for key in ("schedule", "capacity", "health"):
         if _doc_bytes(doc) <= _SNAPSHOT_MAX_BYTES:
             return
         doc.pop(key, None)
+    # v0.3.1: the per-session cwd is dossier-only convenience with no
+    # live-map function — shed after the optional sections and BEFORE any
+    # telemetry key (titles stay the last thing to go, §11).
+    for a in agents:
+        if _doc_bytes(doc) <= _SNAPSHOT_MAX_BYTES:
+            break
+        a.pop("cwd", None)
+        a.pop("cwd_source", None)
+    # the token registers presence (§4): with the last cwd shed, it goes too
+    if not any("cwd" in a for a in agents):
+        caps = doc.get("capabilities")
+        if isinstance(caps, list) and "session_cwd" in caps:
+            caps.remove("session_cwd")
     for a in agents:
         if _doc_bytes(doc) <= _SNAPSHOT_MAX_BYTES:
             return
+        # v0.3.1: the last-stop evidence trio sheds together with
+        # last_stop (one unit of telemetry; tiny and high value — they
+        # go AFTER cwd, never before it), still before titles (§11).
         for k in ("children", "events", "phase", "trail", "last_event",
+                  "last_stop", "last_stop_detail", "last_stop_at",
                   "tool_started_at", "tool", "activity", "cost_usd",
                   "output_tokens", "context_tokens", "started_at",
                   "effort", "provider", "model"):
@@ -1779,12 +2340,26 @@ def _snapshot_doc():
         except Exception:            # telemetry must never fail the map
             tele = None
     focused_pane = snap.get("focused_pane_id") or None
+    pane_cwd = _pane_cwd_map(snap)
     workspaces = []
     idx = 0
     for r in rows:
         ags = []
         for a in r["agents"]:
-            ags.append(_snapshot_agent(a, tele[idx] if tele else None))
+            ag = _snapshot_agent(a, tele[idx] if tele else None)
+            # v0.3.1 pane-source fallback: when the transcript gave no cwd,
+            # the pane's cwd as Herdr reports it (agent row first, then the
+            # hosting pane row by pane_id). Both fields appear together or
+            # not at all; anything unsanitisable omits the pair.
+            if "cwd" not in ag and tendril_telemetry is not None:
+                raw = a.get("cwd")
+                if not isinstance(raw, str) or not raw:
+                    raw = pane_cwd.get(a.get("pane_id"))
+                cw = tendril_telemetry.wire_cwd(raw)
+                if cw:
+                    ag["cwd"] = cw
+                    ag["cwd_source"] = "pane"
+            ags.append(ag)
             idx += 1
         workspaces.append({
             "id": r["id"],
@@ -1804,6 +2379,10 @@ def _snapshot_doc():
         # get a tiny not-modified line for unchanged polls (D11 freshness).
         "capabilities": ["subagents", "etag"],
     }
+    # v0.3.1: the capability token registers only when at least one session
+    # actually carries a cwd (present-but-empty registers nothing, §4).
+    if any("cwd" in a for ws in workspaces for a in ws.get("agents", [])):
+        doc["capabilities"].append("session_cwd")
     # Provider discovery is independent from quota metrics. The already
     # sanitized telemetry rows are enough to make an active/new provider
     # visible immediately, even when it has no adapter or usage sample yet.
@@ -1838,6 +2417,15 @@ def _snapshot_doc():
         tendril_titles.annotate_document(doc, rows)
         if "titles" not in doc["capabilities"]:
             doc["capabilities"].append("titles")
+    except Exception:
+        pass
+    # v0.3.3: this host answers `capacity --refresh --json` single-flight.
+    # Appended LAST: phones before 0.3.3 read only the first eight tokens.
+    try:
+        import tendril_capacity
+        if hasattr(tendril_capacity, "refresh_section") \
+                and "capacity_refresh" not in doc["capabilities"]:
+            doc["capabilities"].append("capacity_refresh")
     except Exception:
         pass
     _enforce_doc_cap(doc)
@@ -2040,6 +2628,19 @@ def _schedule_launcher():
     return launch
 
 
+def _schedule_capacity():
+    """provider_id → the scheduler's fresh-enough capacity record, LAZY:
+    only an ON RESET add pays the bounded provider read (the add replies
+    after it; every other trigger never touches capacity)."""
+    def capacity(provider):
+        try:
+            import tendril_capacity
+            return tendril_capacity.provider_state(provider)
+        except Exception:
+            return None
+    return capacity
+
+
 def _schedule_lookup():
     """pane → agent row for §7.3 add-time target validation, built lazily:
     a plain new-pane add never pays a herdr call. started_at comes from
@@ -2103,8 +2704,20 @@ def _schedule_cmd(args):
     ts = tendril_schedule
     _, store_path, _ = ts.store_paths()
     if verb == "tick" and len(args) == 1:
-        snap = snapshot()
-        if snap is None:
+        def capacity(pid):
+            try:
+                import tendril_capacity
+                return tendril_capacity.provider_state(pid)
+            except Exception:
+                return None
+        ts.note_tick()          # proof that something runs this here
+        # the snapshot is taken inside the tick's lock (D-W51-01)
+        summary, err = ts.run_tick(store_path,
+                                   snap=snapshot, capacity=capacity,
+                                   launcher=_schedule_launcher(),
+                                   notifier=_schedule_notifier(),
+                                   started_at_of=_schedule_started_at_of)
+        if err == ts.E_NO_HERDR:
             # RC2 fix: Herdr down (or no client resolved) used to feed
             # snap=None into the tick and crash the timer with TypeError
             # (run([None, "api", "snapshot"])) or fail due tasks with
@@ -2114,17 +2727,6 @@ def _schedule_cmd(args):
                 "at": int(time.time()), "launched": 0,
                 "transitions": 0}, "herdr": "unavailable"})
             return 0
-        def capacity(pid):
-            try:
-                import tendril_capacity
-                return tendril_capacity.provider_state(pid)
-            except Exception:
-                return None
-        summary, err = ts.run_tick(store_path, now=time.time(),
-                                   snap=snap, capacity=capacity,
-                                   launcher=_schedule_launcher(),
-                                   notifier=_schedule_notifier(),
-                                   started_at_of=_schedule_started_at_of)
         if summary is None:
             _schedule_reply({"ok": False, "error": err})
             return 1
@@ -2165,7 +2767,8 @@ def _schedule_cmd(args):
         return 0
     if verb == "add" and len(args) == 2:
         now = time.time()
-        task, err = ts.decode_add(args[1], now, lookup=_schedule_lookup())
+        task, err = ts.decode_add(args[1], now, capacity=_schedule_capacity(),
+                                  lookup=_schedule_lookup())
         if err is None:
             task, err = ts.add_task(store_path, task, now)
         if err is not None:
@@ -2183,8 +2786,35 @@ def _schedule_cmd(args):
             return 1
         _schedule_reply({"ok": True, "task": ts.project(task)})
         return 0
+    if verb in ("update", "pause", "resume") \
+            and len(args) == (3 if verb == "update" else 2):
+        # v0.3.3 native edit: refusals carry a machine word beside the phrase
+        # and, when the task still exists, how it stands right now
+        if not ts.ID_RE.match(args[1]):
+            _schedule_reply({"ok": False, "error": ts.E_ID, "code": "invalid"})
+            return 1
+        now, current = time.time(), None
+        if verb == "update":
+            task, err, current = ts.update_task(
+                store_path, args[1], args[2], now,
+                capacity=_schedule_capacity(), lookup=_schedule_lookup())
+        elif verb == "pause":
+            task, err = ts.pause_task(store_path, args[1], now)
+        else:
+            task, err = ts.resume_task(store_path, args[1], now,
+                                       capacity=_schedule_capacity())
+        if err is not None:
+            doc = {"ok": False, "error": err,
+                   "code": ts.CODES.get(err, "invalid")}
+            if current is not None:
+                doc["task"] = ts.project(current)
+            _schedule_reply(doc)
+            return 1
+        _schedule_reply({"ok": True, "task": ts.project(task)})
+        return 0
     print("usage: remote-agents schedule tick|list [--json]|show <id>"
-          "|add <b64url>|cancel <id>", file=sys.stderr)
+          "|add <b64url>|update <id> <b64url>|pause <id>|resume <id>"
+          "|cancel <id>", file=sys.stderr)
     return 2
 
 
@@ -2256,6 +2886,24 @@ def _titles_cmd(args):
     return tendril_titles.main(args)
 
 
+def _naming_cmd(args):
+    """`naming install|status|enable|disable|migrate|rollback` — the
+    v0.3.2 automatic session-naming extension lifecycle (tendril-auto-name,
+    vendored from MIT pi-auto-session-name@0.1.1). Opt-in default-OFF:
+    install is a human-invoked idempotent copy into
+    ~/.pi/agent/extensions/tendril-auto-name/ with third-party-naming-
+    package detection; enable passes a STATIC model-registry check before
+    writing automatic:true. Never runs on its own, never touches
+    settings.json, never opens a network connection."""
+    try:
+        import tendril_naming
+    except Exception:
+        print("no naming module: tendril_naming.py missing next to "
+              "remote-agents", file=sys.stderr)
+        return 1
+    return tendril_naming.main(args)
+
+
 def _health_notifier():
     """notifier(kind, title, body) pushing HERDR OFFLINE / HERDR RESTORED
     via herdr-notify send() — same lazy wiring as _schedule_notifier; None
@@ -2320,12 +2968,21 @@ def _health_cmd(args):
 
 def _herdr_cmd(args):
     """`herdr restart|stop|start` — the fixed recovery verbs (contract
-    §6.1): argv-only start through Herdr's supported headless lifecycle,
-    VERIFIED before an ok; guard + rate limit per the contract. Reply is
+    §6.1, v0.3.1 P0 invariant): argv-only start through Herdr's supported
+    headless lifecycle, VERIFIED before an ok; guard + rate limit per the
+    contract. TENDRIL never terminates a running server: restart refuses
+    while one answers (mismatch = diagnostic + human instruction), start
+    only revives when nothing answers, and `stop` is human-only — the
+    stop gate (tendril_health.stop_gate) demands an interactive local
+    TTY, the --i-understand-this-kills-all-sessions flag, and no SSH /
+    Herdr-pane context, so the phone can never stop the server. Reply is
     ONE JSON line; exit 0 only on ok."""
     verb = args[0] if args else ""
-    if verb not in ("restart", "stop", "start") or len(args) != 1:
-        print("usage: remote-agents herdr restart|stop|start",
+    if verb not in ("restart", "stop", "start") or not args \
+            or len(args) > 2 \
+            or (len(args) == 2 and verb != "stop"):
+        print("usage: remote-agents herdr restart|stop|start"
+              "   (stop accepts --i-understand-this-kills-all-sessions)",
               file=sys.stderr)
         return 2
     try:
@@ -2334,10 +2991,36 @@ def _herdr_cmd(args):
         print("no health module: tendril_health.py missing next to"
               " remote-agents", file=sys.stderr)
         return 1
+    if len(args) == 2 \
+            and args[1] != tendril_health.STOP_CONFIRM_FLAG:
+        print("usage: remote-agents herdr stop %s"
+              % tendril_health.STOP_CONFIRM_FLAG, file=sys.stderr)
+        return 2
     doc = tendril_health.herdr_verb(verb, host=HOST_LABEL, herdr=HERDR,
                                     run=run)
     print(json.dumps(doc, separators=(",", ":")))
     return 0 if doc.get("ok") else 1
+
+
+def _usage_cmd(rest):
+    """`usage --series 24h|7d` — ONE compact JSON line: recorded token
+    consumption in 15-minute (24h) or hourly (7d) buckets per provider and
+    model, with the sessions behind it. Read-only, local transcripts only,
+    never the network. Exit 0 ok, 2 usage, 1 unavailable."""
+    if len(rest) != 2 or rest[0] != "--series" \
+            or rest[1] not in ("24h", "7d"):
+        print("usage: remote-agents usage --series 24h|7d", file=sys.stderr)
+        return 2
+    try:
+        import tendril_usage
+        doc = tendril_usage.series(rest[1], snap=snapshot())
+    except Exception:
+        doc = None
+    if not isinstance(doc, dict):
+        print("usage series unavailable on this host", file=sys.stderr)
+        return 1
+    print(json.dumps(doc, separators=(",", ":")))
+    return 0
 
 
 def _capacity_cmd(rest):
@@ -2353,7 +3036,8 @@ def _capacity_cmd(rest):
     serves the cached/locally-derived section through snapshot_section's
     1 s budget (instant when the cache is fresh) and never touches the
     network; --refresh rescans now and also allows the enabled network
-    adapters. Exit 0 ok, 2 usage, 1 module missing."""
+    adapters. Exit 0 ok, 2 usage, 1 module missing or
+    refresh failed."""
     flags = [a for a in rest if a.startswith("--")]
     pos = [a for a in rest if not a.startswith("--")]
     if [f for f in flags if f not in ("--json", "--refresh")] \
@@ -2375,12 +3059,17 @@ def _capacity_cmd(rest):
     if not pos or pos[0] == "status":
         try:
             if refresh:
-                sec = cap.collect(refresh=True,
-                                  budget_s=cap.REFRESH_BUDGET_S)
+                sec = cap.refresh_section()
             else:
                 sec = cap.snapshot_section(budget_s=1.0)[0]
         except Exception:
             sec = None
+        if refresh and not pos and (not isinstance(sec, dict) or not sec):
+            # never answer a failed refresh with an empty provider list: the
+            # caller keeps its last reading, with its original timestamps
+            print("capacity refresh failed; the last reading is unchanged",
+                  file=sys.stderr)
+            return 1
         if not isinstance(sec, dict) or not sec:
             sec = {"generated_at": int(time.time()), "providers": []}
         if not pos:
@@ -2611,6 +3300,134 @@ def _service(args):
     return tendril_host.main(["service", args[0]])
 
 
+KEEP_EVERY_S = 30
+
+
+def _keep_lock(d, name, patience=0.0):
+    """The kernel's lock for one role, or None while another process has it.
+    A dead process holds nothing, so nothing stale can be in the way. The
+    short [patience] outlasts somebody who only looks (tendril_schedule.held)."""
+    import fcntl
+    fd = os.open(os.path.join(d, name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    end = time.monotonic() + patience
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+
+
+def _keep_running(d):
+    import tendril_schedule
+    return tendril_schedule.held(os.path.join(d, "keep.lock"))
+
+
+def _keep_status(d):
+    """One line for a person, exit 0 while the scheduler is really driven."""
+    import tendril_schedule
+    ok, at = tendril_schedule.driven(), tendril_schedule.last_tick()
+    ago = "" if at is None else ", last run %d s ago" % max(0, time.time() - at)
+    who = "tendril keep" if _keep_running(d) else "a timer" if ok else "nothing"
+    print("Scheduler %s: driven by %s%s." % ("running" if ok else "stopped", who, ago))
+    return 0 if ok else 1
+
+
+def _keep_asked(d):
+    """The last request to end, as something that only differs. A request is a
+    file nobody has to clean up: whoever started after it does not mean it."""
+    try:
+        return os.lstat(os.path.join(d, "keep.stop")).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _keep_nap(d, before, seconds):
+    """Sleep, or True as soon as a request to end arrives."""
+    end = time.monotonic() + seconds
+    while _keep_asked(d) == before:
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.5))
+    return True
+
+
+def _keep_stop(d):
+    """Asks, and waits. No process is ever signalled from here: what TENDRIL
+    cannot aim at itself it cannot aim at Herdr by mistake either."""
+    if not _keep_running(d):
+        print("No keeper runs here.")
+        return 1
+    path = os.path.join(d, "keep.stop")
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        now = time.time_ns()
+        os.utime(path, ns=(now, now))
+    except OSError as exc:
+        print("tendril keep: could not ask it to end (%s)" % exc.strerror, file=sys.stderr)
+        return 1
+    for _ in range(600):                        # a round under way is finished first
+        if not _keep_running(d):
+            print("The keeper has ended. If this machine's start script or a supervisor runs it, that starts"
+                  " it again;\notherwise armed tasks wait here until somebody does:  tendril keep")
+            return 0
+        time.sleep(0.1)
+    print("tendril keep: it finishes its round and then ends", file=sys.stderr)
+    return 1
+
+
+def _keep(args):
+    """`tendril keep`: what the two timers and the watcher unit do, in one
+    ordinary foreground process, for a machine nobody runs services on (a
+    container, a server without systemd). One per user; Ctrl+C ends it and
+    everything it started. It starts its watcher again when that ends; it
+    does not start itself again, and says so nowhere: that is for whatever
+    started it. `--once` is one round, for a cron line."""
+    if args not in ([], ["--once"], ["--stop"], ["--status"]):
+        print("usage: tendril keep [--status | --stop | --once]", file=sys.stderr)
+        return 2
+    d = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "tendril")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    me = os.path.abspath(__file__)
+    if args and args != ["--once"]:
+        return _keep_stop(d) if args == ["--stop"] else _keep_status(d)
+    lock = _keep_lock(d, "keep.lock", 0.3)      # held by this process until it ends
+    if lock is None:
+        print("tendril keep is already running here.")
+        return 0
+
+    def round_():
+        for verb in ("schedule", "health"):
+            try:
+                subprocess.run([sys.executable, me, verb, "tick"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300,
+                               env=dict(os.environ, TENDRIL_TICK_BY="cron" if args else "keep"))
+            except (OSError, subprocess.TimeoutExpired):
+                pass                            # the next round tries again
+    if args:
+        round_()
+        return 0
+    watcher = os.path.join(os.path.dirname(me), "herdr-notify")
+    child = None
+    before = _keep_asked(d)
+    print("Keeping TENDRIL: scheduler, guardian, pairing and notifications. Ctrl+C ends it.", flush=True)
+    try:
+        while True:
+            if os.path.isfile(watcher) and (child is None or child.poll() is not None):
+                child = subprocess.Popen([sys.executable, watcher], stdin=subprocess.DEVNULL,
+                                         env=dict(os.environ, TENDRIL_KEEPER=str(os.getpid())))
+            round_()
+            if _keep_nap(d, before, KEEP_EVERY_S):
+                return 0                        # (the watcher sees its keeper gone and ends too)
+    except KeyboardInterrupt:
+        print("")
+        return 0
+
+
 def _pair_ssh_target():
     """Where the phone dials: config SSH_TARGET -> the Tailscale MagicDNS
     FQDN when answerable -> config SSH_ALIAS -> the host identity itself
@@ -2813,7 +3630,7 @@ def _pair_wait(session, interval=2.0):
             if state in ("expired", "none"):
                 if tty:
                     sys.stdout.write("\r\033[K")
-                print("  The pairing QR expired. Run  tendril --pair  for a new one.")
+                print("  The pairing QR expired. Run  tendril pair  for a new one.")
                 return 1
             unreachable = unreachable + 1 if state == "unreachable" else 0
             left = max(0, int(session["expires"] - time.time()))
@@ -2866,6 +3683,112 @@ def _install_cmd(rest):
     os.execve(sh, [sh, setup], env)
 
 
+def _pair_remote_command():
+    """What runs on the far machine: its own `tendril pair`, code first, then
+    one word when the phone's key is in. A fixed string, nothing interpolated."""
+    return 'PATH="$HOME/.local/bin:$PATH" exec tendril pair --code --wait'
+
+
+def _pair_through(name):
+    """`tendril pair <ssh-name>` (v0.3.3): add a machine THIS computer already
+    logs in to, jump host included. The far machine makes its own one-time
+    code and takes the phone's key itself; this computer adds the way there
+    and both keys it had already verified, and shows the QR."""
+    if tendril_route is None or tendril_link is None:
+        print("tendril_route.py is missing next to remote-agents; re-run ./install",
+              file=sys.stderr)
+        return 1
+    try:
+        route = tendril_route.resolve(name)
+    except tendril_route.RouteError as exc:
+        print(f"tendril pair: {exc}", file=sys.stderr)
+        return 1
+    print(f"{C_GRAY}Asking {name} for a pairing code{C_RESET}", file=sys.stderr)
+    try:
+        far = subprocess.Popen(
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30",
+             "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no",
+             "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "ClearAllForwardings=yes",
+             "--", name, _pair_remote_command()],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True)
+    except OSError as exc:
+        print(f"tendril pair: ssh could not start ({exc.strerror})", file=sys.stderr)
+        return 1
+    try:
+        first = far.stdout.readline().strip()
+        try:
+            doc = tendril_link.decode_pairing(first)
+            if doc["v"] != 3:
+                raise tendril_link.LinkError("no enrollment")
+            code = tendril_link.pairing_code_v3(
+                doc["h"], name, route["user"], doc["n"], doc["t"], token=doc.get("k"),
+                enroll_topic=doc["e"], enroll_secret=doc["x"], hostkey_fp=route["key"],
+                address=route["address"], jump=route["jump"], jump_fp=route["jump_key"])
+        except tendril_link.LinkError:
+            far.stdout.close()              # the far side stops by itself: nobody reads it
+            try:
+                why, rc = (far.stderr.read(4096) or "").strip().splitlines(), far.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                why, rc = [], None
+            print(f"tendril pair: {name} gave no pairing code.", file=sys.stderr)
+            if rc == 255:
+                print("  ssh could not log in. Check that  "
+                      f"ssh {name}  works without a password.", file=sys.stderr)
+            else:
+                print("  Is TENDRIL 0.3.3 installed there, with notifications set up?"
+                      "  On that machine:  tendril install", file=sys.stderr)
+            if why:
+                print("  " + "".join(c for c in why[-1] if c.isprintable())[:200],
+                      file=sys.stderr)
+            return 1
+        print(f"{C_LIME}TENDRIL // ADD {name.upper()} TO YOUR PHONE{C_RESET}")
+        print("")
+        for label, value in (("MACHINE", doc["h"]), ("THROUGH", route["jump"] or "direct"),
+                             ("ITS KEY", route["key"]), ("JUMP KEY", route["jump_key"])):
+            if value:
+                print(f"{C_GRAY}  {label:<9}{C_RESET}{value}")
+        print("")
+        if _pair_qr(code):
+            print("")
+        print(f"  In {C_LIME}TENDRIL Link{C_RESET}: host selector, Add a machine, scan.")
+        print(f"{C_GRAY}  One phone, valid 10 minutes. The same code as text:{C_RESET}")
+        print(code)
+        print("", flush=True)
+        for line in far.stdout:
+            if line.startswith("ENROLLED "):
+                print(f"  {C_LIME}\u2713{C_RESET} {name} took the phone's key "
+                      f"{C_GRAY}{line.strip()[9:80]}{C_RESET}")
+        rc = far.wait()
+        if rc:
+            print("  The code expired. Run the same command for a new one.")
+        return 1 if rc else 0
+    except KeyboardInterrupt:
+        # Ctrl+C reached ssh as well; the far machine sees its reader gone and stops
+        print("\n  Stopped. That code is no longer accepted.")
+        return 0
+
+
+def _pair_wait_plain(session, interval=2.0):
+    """`tendril pair --code --wait`: for `tendril pair <ssh-name>` on another
+    computer. One line when the phone is in; ends with the session, or when
+    the reader is gone (its ssh ended: nobody shows this code any more)."""
+    reader = select.poll()
+    reader.register(sys.stdout.fileno(), 0)         # POLLERR / POLLHUP only
+    while True:
+        res = tendril_enroll.process_once(session)
+        if res.get("state") == "enrolled":
+            print(f"ENROLLED {res.get('label')} {res.get('fingerprint') or ''}", flush=True)
+            return 0
+        if res.get("state") in ("expired", "none"):
+            return 1
+        if reader.poll(0):
+            if (tendril_enroll.pending() or {}).get("topic") == session["topic"]:
+                tendril_enroll.clear()
+            return 1
+        time.sleep(interval)
+
+
 def _pair(args):
     """`tendril --pair`: pair a phone with TENDRIL Link (v0.2.1).
 
@@ -2879,16 +3802,19 @@ def _pair(args):
     a session-token position. Invalid values: one clear error, no code."""
     rest = [a for a in args if a != "--pair"]
     # --show-code: accepted for compatibility (the code is always shown now)
-    flags = {"--code", "--manual", "--legacy", "--show-code", "--no-wait"}
+    flags = {"--code", "--manual", "--legacy", "--show-code", "--no-wait", "--wait"}
     code_only = "--code" in rest
     manual = "--manual" in rest
     legacy = "--legacy" in rest
     show_code = "--show-code" in rest
     no_wait = "--no-wait" in rest
+    code_wait = "--wait" in rest
     rest = [a for a in rest if a not in flags]
     if rest or args.count("--pair") != 1 \
-            or (code_only + manual + legacy + show_code) > 1:
-        print("usage: tendril --pair [--code | --manual | --legacy] [--no-wait]",
+            or (code_only + manual + legacy + show_code) > 1 \
+            or (code_wait and (not code_only or no_wait)):
+        print("usage: tendril pair [--code | --manual | --legacy] [--no-wait]\n"
+              "       tendril pair <ssh-name>     a machine this computer can already ssh to",
               file=sys.stderr)
         return 2
     if tendril_link is None or not hasattr(tendril_link, "pairing_code_v3"):
@@ -2924,7 +3850,9 @@ def _pair(args):
             print(f"cannot pair: {exc}", file=sys.stderr)
             return 1
     if code_only:
-        print(code)
+        print(code, flush=True)
+        if code_wait:
+            return _pair_wait_plain(session) if session is not None else 1
         return 0
     _pair_print("manual" if manual else "pretty", code, host, target, user,
                 notify_ready, enroll=session is not None)
@@ -2998,13 +3926,21 @@ persistent AI agents.
                               one-shot §11 migration: derive titles for old
                               sessions that have none; writes ONLY the host
                               cache, never the transcripts. Idempotent
+  tendril naming install|status|enable|disable|migrate|rollback
+                              the v0.3.2 automatic-naming extension
+                              (tendril-auto-name): idempotent install with
+                              third-party-naming-package detection, static
+                              model-registry check at enable (opt-in,
+                              default OFF), targeted summary-cache
+                              migration, rollback. Host-managed; never
+                              runs on its own; settings.json untouched
   tendril service status|start|stop|restart|logs
                               the notification watcher, on launchd or systemd
   tendril install [--no-pair]  install / repair this host: Herdr, runtime,
                               scheduler, guardian, notifications, capacity,
                               health — then the phone pairing QR (first time)
-  tendril --pair [--code | --manual | --legacy] [--no-wait]
-                              pair a phone with TENDRIL Link: a one-time QR
+  tendril pair [--code | --manual | --legacy] [--no-wait]
+                              (also: tendril --pair) pair a phone with TENDRIL Link: a one-time QR
                               (host, notifications and a 10-minute, one-phone
                               SSH-key enrollment), then waits until the phone
                               is linked. The same code is printed under the
@@ -3012,6 +3948,12 @@ persistent AI agents.
                               shows only that code, --code prints the bare
                               code, --legacy is the old password-based Termux
                               bootstrap (hosts without notifications)
+  tendril pair <ssh-name>     add a machine this computer can already ssh to,
+                              a jump host in between included: shows its QR here
+  tendril keep [--status | --stop | --once]
+                              run scheduler, guardian and notifications in this
+                              terminal, on a machine without systemd. Its start
+                              script has to start it, and start it again
   tendril --upgrade [--verbose]
                               self-update: fetch + fast-forward the recorded
                               source checkout, then ./install --upgrade
@@ -3022,9 +3964,11 @@ persistent AI agents.
                               assets, one asset's raw bytes (tendril,
                               termux-url-opener, agent, link-apk), or a
                               generated setup/upgrade script for Termux
-  tendril --link-open-request <nonce>
-                              consume-and-report the selector's L request of
-                              one phone launch: prints `open` once, then clears
+  tendril --link-open-request <nonce> [<outcome-nonce>]
+                              consume-and-report the selector's L request and
+                              (new launcher) the mosh entry-outcome record of
+                              one phone launch: prints `open` once and
+                              `outcome_v=1` + `entry_rc=<n>|absent`, then clears
   tendril --link-stage <path> stage a built TENDRIL Link APK (tendril-link.apk
                               + tendril-link.json) so phones can pick it up
   tendril --link-fetch [<tag>] stage the OFFICIAL release of TENDRIL Link from
@@ -3106,7 +4050,17 @@ def main():
         return _upgrade(args)
     if "--link-open-request" in args:
         i = args.index("--link-open-request")
-        return _link_open_request(args[i + 1] if i + 1 < len(args) else None)
+        nonce = args[i + 1] if i + 1 < len(args) else None
+        outcome_nonce = args[i + 2] if i + 2 < len(args) else None
+        return _link_open_request(nonce, outcome_nonce)
+    if args[:1] == ["keep"]:
+        return _keep(args[1:])
+    if args[:1] == ["pair"]:
+        # `tendril pair`: what a person types on a headless machine. The same
+        # flow as --pair; a workspace labelled "pair" is still reached by id.
+        if len(args) == 2 and not args[1].startswith("-"):
+            return _pair_through(args[1])
+        args = ["--pair"] + args[1:]
     if "--pair" in args:
         return _pair(args)
     if any(a in args for a in PHONE_FLAGS):
@@ -3133,12 +4087,16 @@ def main():
         return _install_cmd(args[1:])
     if args[:1] == ["capacity"]:
         return _capacity_cmd(args[1:])
+    if args[:1] == ["usage"]:
+        return _usage_cmd(args[1:])
     if args[:1] == ["schedule"]:
         return _schedule_cmd(args[1:])
     if args[:1] == ["rename-session"]:
         return _rename_session_cmd(args[1:])
     if args[:1] == ["titles"]:
         return _titles_cmd(args[1:])
+    if args[:1] == ["naming"]:
+        return _naming_cmd(args[1:])
     if args[:1] == ["health"]:
         return _health_cmd(args[1:])
     if args[:1] == ["herdr"]:
@@ -3166,6 +4124,8 @@ def main():
               file=sys.stderr)
         print("       remote-agents rename-session <pane_id> <title|--clear> "
               "| titles backfill [--dry-run]", file=sys.stderr)
+        print("       remote-agents naming install|status|enable|disable|"
+              "migrate|rollback", file=sys.stderr)
         print("       remote-agents capacity enable|disable "
               "<claude_oauth|codex_wham|zai_quota>", file=sys.stderr)
         print("       remote-agents install [--no-pair] | --pair [--code | --manual | --legacy] "

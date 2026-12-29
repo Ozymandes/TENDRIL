@@ -34,6 +34,7 @@ from importlib.machinery import SourceFileLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(REPO, "bin", "remote-agents")
 sys.path.insert(0, os.path.join(REPO, "bin"))
+import tendril_enroll
 import tendril_link as tl  # noqa: E402
 
 
@@ -74,7 +75,7 @@ V2_NTK_CODE = ("TENDRIL2:eyJoIjoib21hcmNoeSIsImsiOiJ0a19hYWFhYWFhYWFhYWFhYWF"
 # a real-shaped ed25519 host key (public; fingerprint pinned below)
 HOSTKEY_LINE = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHk7JzE4q2y5mX1cQ1nJ2b6v1W"
                 "0s9sYp8mE3Rk2xYf4a root@omarchy")
-USAGE = "usage: tendril --pair [--code | --manual | --legacy] [--no-wait]"
+USAGE = "usage: tendril pair [--code | --manual | --legacy] [--no-wait]"
 
 
 def decode_v3(code):
@@ -187,6 +188,59 @@ class PairCodeOnly(PairBase):
         p = self.run_pair("--pair", "--code",
                           TENDRIL_HOSTKEY_PUB=os.path.join(self.tmp, "none.pub"))
         self.assertNotIn("f", decode_v3(p.stdout.strip()))
+
+    def test_bare_word_pair_is_the_same_flow(self):
+        # what the phone asks a person to type on a headless machine
+        doc = decode_v3(self.run_pair("pair", "--code").stdout.strip())
+        self.assertEqual(sorted(doc), sorted(decode_v3(
+            self.run_pair("--pair", "--code").stdout.strip())))
+        p = self.run_pair("pair", "some", "where")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(USAGE, p.stderr)
+        self.assertEqual(p.stdout, "")           # a refused call prints no code
+
+    def far(self, body):
+        """An ssh that knows one machine behind a jump host and runs [body] there."""
+        key = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43
+        self.far_fp = tendril_enroll.fingerprint_of_pubkey_line("ssh-ed25519 " + key)
+        for name, text in (
+                ("ssh", "#!/bin/sh\nif [ \"$1\" = -G ]; then case $3 in\n"
+                        "bench) printf 'user dev\\nhostname 127.0.0.1\\nport 2222\\nproxyjump gate\\nuserknownhostsfile /etc/hosts\\n';;\n"
+                        "gate) printf 'user sam\\nhostname jump.example\\nport 1122\\nuserknownhostsfile /etc/hosts\\n';;\nesac; exit 0; fi\n"
+                        "printf '%s\\n' \"$*\" >> '" + self.tmp + "/ssh.log'\n" + body),
+                ("ssh-keygen", "#!/bin/sh\necho \"$2 ssh-ed25519 " + key + "\"\n")):
+            path = os.path.join(self.bindir, name)
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+
+    def test_pair_through_adds_the_way_to_the_far_machines_own_code(self):
+        far_code = tl.pairing_code_v3("atelier", "localhost", "dev", "https://ntfy.sh", "topic",
+                                      enroll_topic="tendril-enroll-" + "a" * 24, enroll_secret="b" * 32)
+        self.far("echo %s\necho 'ENROLLED phone SHA256:x'\n" % far_code)
+        p = self.run_pair("pair", "bench")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        doc = tl.decode_pairing([ln for ln in p.stdout.splitlines() if ln.startswith("TENDRIL3:")][0])
+        self.assertEqual((doc["h"], doc["s"], doc["u"], doc["a"], doc["j"], doc["f"], doc["x"]),
+                         ("atelier", "bench", "dev", "127.0.0.1:2222", "sam@jump.example:1122",
+                          self.far_fp, "b" * 32))
+        self.assertIn("took the phone's key", p.stdout)
+        with open(os.path.join(self.tmp, "ssh.log")) as f:
+            log = f.read()
+        self.assertEqual(log.count("\n"), 1, "one login, one fixed command")
+        for want in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no", "tendril pair --code --wait"):
+            self.assertIn(want, log)
+
+    def test_pair_through_says_what_is_missing(self):
+        for body, say in (("echo 'tendril: not found' >&2; exit 127\n", "Is TENDRIL 0.3.3 installed there"),
+                          ("exit 255\n", "could not log in"),
+                          ("echo TENDRIL1:junk; exit 0\n", "gave no pairing code")):
+            with self.subTest(say):
+                self.far(body)
+                p = self.run_pair("pair", "bench")
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(say, p.stderr)
+                self.assertNotIn("TENDRIL3:", p.stdout)
 
     def test_code_and_manual_flags_are_exclusive(self):
         p = self.run_pair("--pair", "--code", "--manual")

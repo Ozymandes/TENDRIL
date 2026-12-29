@@ -1,0 +1,21 @@
+{
+  "name": "tendril-auto-name",
+  "version": "0.1.1-tendril.1",
+  "description": "TENDRIL's vendored adaptation of pi-auto-session-name: automatic Pi session naming, opt-in default-off, with host-readable provenance markers.",
+  "type": "module",
+  "private": true,
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "upstream": {
+    "name": "pi-auto-session-name",
+    "version": "0.1.1",
+    "license": "MIT",
+    "author": "Pat Woz (patlux)",
+    "url": "https://github.com/patlux/pi-auto-session-name",
+    "tarball_sha256": "f7cccb573f28377938fa8f8a24ce1397f604b1e26b9bf7c8bb01c7b1c33a15ab"
+  },
+  "license": "MIT"
+}

@@ -28,8 +28,10 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -71,7 +73,7 @@ def payload(**over):
     return doc
 
 
-def cap_of(state="ready", resets_at=None, provider="claude"):
+def cap_of(state="ready", resets_at=None, provider="claude", observed=None):
     """capacity(provider) fake in the tendril_capacity.provider_state shape."""
     windows = []
     if resets_at is not None:
@@ -82,8 +84,22 @@ def cap_of(state="ready", resets_at=None, provider="claude"):
         if pid != provider:
             return None
         return {"id": pid, "state": state, "windows": windows,
-                "observed_at": int(NOW)}
+                "observed_at": int(NOW if observed is None else observed)}
     return capacity
+
+
+def quota(session=None, weekly=None, state=None, observed=None, extra=()):
+    """capacity() with a five-hour and a weekly window, each (used, reset);
+    the state is derived the way tendril_capacity derives it."""
+    windows = [{"kind": k, "used_pct": w[0],
+                **({"resets_at": int(w[1])} if w[1] else {})}
+               for k, w in (("session", session), ("weekly", weekly)) if w]
+    worst = max([w["used_pct"] for w in windows] or [0])
+    entry = {"id": "claude", "windows": windows + list(extra),
+             "state": state or ("exhausted" if worst >= 98 else
+                                "critical" if worst >= 90 else "ready"),
+             "observed_at": int(NOW if observed is None else observed)}
+    return lambda pid: entry if pid == "claude" else None
 
 
 def rec_launcher(ok=True, pane="w15:p9", err=None, log=None):
@@ -475,8 +491,8 @@ class TickTests(Base):
                         trigger={"kind": "on_reset", "provider": "claude"})
         self.assertEqual(task["state"], ts.WAITING_FOR_RESET)
         launches = []
-        self.tick(capacity=cap_of("ready", RESET_AT), now=RESET_AT + 1,
-                  launcher=rec_launcher(log=launches))
+        self.tick(capacity=cap_of("ready", RESET_AT, observed=RESET_AT + 1),
+                  now=RESET_AT + 1, launcher=rec_launcher(log=launches))
         self.assertEqual(self.row(task)["state"], ts.RUNNING)
         self.assertEqual(launches, [task["id"]])
 
@@ -494,12 +510,23 @@ class TickTests(Base):
                   launcher=rec_launcher())
         self.assertEqual(self.row(task)["state"], ts.WAITING_FOR_RESET)
 
-    def test_waiting_reset_ready_with_no_fresh_sample(self):
-        # clock past resets_at + no evidence of a newer 429 → READY
-        task = self.add(capacity=cap_of("exhausted", RESET_AT),
+    def test_waiting_reset_needs_the_provider_to_confirm(self):
+        # repointed: the clock alone used to be enough. ON RESET runs on
+        # REPORTED capacity; silence, "unknown" and a reading from before
+        # the reset are none, and the task says what it waits for
+        task = self.add(capacity=cap_of("exhausted", self.SOON),
                         trigger={"kind": "on_reset", "provider": "claude"})
-        self.tick(capacity=lambda pid: None, now=RESET_AT + 1,
-                  launcher=rec_launcher())
+        for silent in (lambda pid: None, cap_of("unknown", observed=self.SOON),
+                       quota(weekly=(40, self.SOON + 9000))):
+            self.tick(capacity=silent, now=self.SOON + 1,
+                      launcher=rec_launcher())
+            row = self.row(task)
+            self.assertEqual(row["state"], ts.WAITING_FOR_RESET)
+            self.assertEqual(ts.project(row)["reason"],
+                             "waiting for claude to confirm capacity")
+        self.tick(capacity=quota(weekly=(40, self.SOON + 9000),
+                                 observed=self.SOON + 30),
+                  now=self.SOON + 31, launcher=rec_launcher())
         self.assertEqual(self.row(task)["state"], ts.RUNNING)
 
     def test_waiting_reset_refreshes_resets_at_when_later(self):
@@ -513,6 +540,130 @@ class TickTests(Base):
         self.assertEqual(row["resets_at"], later)
         self.assertEqual(row["due_at"], later)
         self.assertEqual(events, [])
+
+    # ON RESET waits for the quota that limits, CAPACITY for room
+    SOON, WEEK = int(NOW) + 3600, int(NOW) + 4 * 86400
+
+    def on_reset(self, capacity, **over):
+        return self.add(capacity=capacity, trigger={
+            "kind": "on_reset", "provider": "claude"}, **over)
+
+    def due(self, task):
+        row = self.row(task)
+        return row["state"], row["due_at"]
+
+    def test_used_up_pct_is_the_providers(self):
+        import tendril_capacity
+        self.assertEqual(ts.USED_UP_PCT, tendril_capacity.EXHAUSTED_PCT)
+
+    def test_five_hour_used_up_weekly_available(self):
+        task = self.on_reset(quota((100, self.SOON), (71, self.WEEK)))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.SOON))
+        # the renewed five-hour window has a next reset of its own: that is
+        # not a reason to wait again
+        launches = []
+        self.tick(capacity=quota((1, self.SOON + 18000), (71, self.WEEK),
+                                 observed=self.SOON + 30),
+                  now=self.SOON + 40, launcher=rec_launcher(log=launches))
+        self.assertEqual(launches, [task["id"]])
+
+    def test_weekly_used_up_five_hour_available(self):
+        task = self.on_reset(quota((10, self.SOON), (99, self.WEEK)))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.WEEK))
+        self.tick(capacity=quota((0, self.SOON + 18000), (99, self.WEEK)),
+                  now=self.SOON + 40, launcher=rec_launcher())
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.WEEK))
+
+    def test_both_used_up_waits_for_the_last_of_them(self):
+        task = self.on_reset(quota((100, self.SOON), (100, self.WEEK)))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.WEEK))
+
+    def test_nothing_used_up_waits_for_the_next_reset(self):
+        task = self.on_reset(quota((0, None), (71, self.WEEK)))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.WEEK))
+        # a five-hour window starts: its reset is the next one now
+        self.tick(capacity=quota((5, self.SOON), (71, self.WEEK)),
+                  launcher=rec_launcher())
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.SOON))
+
+    def test_a_quota_used_up_meanwhile_moves_the_wait(self):
+        task = self.on_reset(quota((50, self.SOON), (97, self.WEEK)))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.SOON))
+        self.tick(capacity=quota((0, None), (99, self.WEEK),
+                                 observed=self.SOON + 30),
+                  now=self.SOON + 40, launcher=rec_launcher())
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.WEEK))
+
+    def test_capacity_without_a_reset_runs_capacity_only(self):
+        spent = quota((100, self.SOON), (71, self.WEEK))
+        reset = self.on_reset(spent, prompt="on reset")
+        room = self.add(capacity=spent, prompt="on capacity", trigger={
+            "kind": "when_available", "provider": "claude"})
+        launches = []
+        self.tick(capacity=spent, launcher=rec_launcher(log=launches))
+        self.assertEqual(launches, [])
+        self.tick(capacity=quota((60, self.SOON), (71, self.WEEK)),
+                  now=NOW + 60, launcher=rec_launcher(log=launches))
+        self.assertEqual(launches, [room["id"]])
+        self.assertEqual(self.due(reset), (ts.WAITING_FOR_RESET, self.SOON))
+
+    def test_a_reset_that_comes_early_is_a_reset(self):
+        task = self.on_reset(quota((100, self.SOON), (71, self.WEEK)))
+        self.tick(capacity=quota((0, None), (71, self.WEEK)), now=NOW + 60,
+                  launcher=rec_launcher())
+        self.assertEqual(self.row(task)["state"], ts.RUNNING)
+
+    def test_unknown_reset_time(self):
+        used_up = self.on_reset(quota((100, None)), prompt="used up")
+        idle = self.on_reset(quota((0, None)), prompt="nothing to renew")
+        for task in (used_up, idle):
+            self.assertEqual(self.due(task), (ts.WAITING_FOR_CAPACITY, None))
+        self.tick(capacity=quota((100, None)), launcher=rec_launcher())
+        self.assertEqual(self.due(used_up), (ts.WAITING_FOR_CAPACITY, None))
+
+    def test_unknown_reset_time_is_not_a_capacity_trigger(self):
+        task = self.on_reset(quota((0, None)))
+        self.tick(capacity=quota((0, None)), launcher=rec_launcher())
+        row = self.row(task)
+        self.assertEqual(row["state"], ts.WAITING_FOR_CAPACITY)
+        self.assertEqual(ts.project(row)["reason"],
+                         "claude reports no coming reset")
+        self.tick(capacity=quota((5, self.SOON)), launcher=rec_launcher())
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.SOON))
+        self.assertNotIn("reason", ts.project(self.row(task)))
+
+    def test_a_used_up_quota_without_a_time_runs_once_it_is_back(self):
+        task = self.on_reset(quota((100, None)))
+        self.tick(capacity=quota((0, self.SOON)), launcher=rec_launcher())
+        self.assertEqual(self.row(task)["state"], ts.RUNNING)
+
+    def test_a_window_that_cannot_be_named_falls_back_to_the_last(self):
+        task = self.on_reset(quota((50, self.SOON), (50, self.WEEK),
+                                   state="exhausted"))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.WEEK))
+
+    def test_a_rate_limit_answer_names_its_own_reset(self):
+        limit = {"kind": "session", "resets_at": self.SOON}
+        task = self.on_reset(quota(weekly=(40, self.WEEK), state="exhausted",
+                                   extra=[limit]))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.SOON))
+
+    def test_a_tool_call_allowance_is_no_reset_to_wait_for(self):
+        tools = {"kind": "monthly", "used_pct": 100.0,
+                 "resets_at": self.WEEK, "measure": "tool_calls"}
+        task = self.on_reset(quota((60, self.SOON), extra=[tools]))
+        self.assertEqual(self.due(task), (ts.WAITING_FOR_RESET, self.SOON))
+
+    def test_on_reset_runs_exactly_once(self):
+        task = self.on_reset(quota((100, self.SOON), (71, self.WEEK)))
+        launches = []
+        for i in range(4):
+            now = self.SOON + 40 + 30 * i
+            self.tick(capacity=quota((1, self.SOON + 18000), (71, self.WEEK),
+                                     observed=now), now=now,
+                      snap=snap_of([pane("w15:p9", "working")]),
+                      launcher=rec_launcher(log=launches))
+        self.assertEqual(launches, [task["id"]])
 
     def test_waiting_capacity_promotes_on_healthy_states(self):
         for state in ("ready", "pressure", "critical"):
@@ -821,10 +972,17 @@ class SectionTests(Base):
 
     def test_section_fresh_host_with_timer(self):
         self.with_timer()
-        section, cap = ts.snapshot_section(home=self.home)
+        # whether systemd runs the machine is the fixture's to say, not the
+        # machine's the tests run on
+        with mock.patch.object(ts, "SYSTEMD_BOOTED", self.home):
+            section, cap = ts.snapshot_section(home=self.home)
         self.assertEqual(cap, "schedule")
         self.assertTrue(section["available"])
         self.assertEqual(section["tasks"], [])
+        with mock.patch.object(ts, "SYSTEMD_BOOTED",
+                               os.path.join(self.home, "absent")):
+            section, _ = ts.snapshot_section(home=self.home)
+        self.assertFalse(section["available"], "a unit file alone keeps nothing")
 
     def test_section_unavailable_without_timer(self):
         section, cap = ts.snapshot_section(home=self.home)
@@ -1657,6 +1815,89 @@ class ReconcileTests(Base):
         self.assertEqual(row["state"], ts.DONE)
         done = [t for t in sec["tasks"] if t["id"] == row["id"]]
         self.assertEqual(done[0]["state"], ts.DONE)
+
+
+class OverlappingTickTests(Base):
+    """D-W51-01: two ticks (or a tick and a phone poll) overlap. The later
+    one waits for the lock holding a picture of the world from BEFORE the
+    first one's launches."""
+
+    add = ReconcileTests.add
+
+    def two_ticks(self, target=None):
+        """Tick B asks for its snapshot, then loses the lock race to tick A,
+        whose launch creates the pane B has never seen."""
+        self.with_timer()
+        saved = self.add(**({"target": target} if target else {}))
+        world = {"panes": [pane("w15:p5", "idle")]}
+        sent = []
+        in_a, b_waiting = threading.Event(), threading.Event()
+
+        def launcher(task):
+            in_a.set()
+            b_waiting.wait(5)
+            time.sleep(0.2)                    # B is blocked on the lock now
+            sent.append(task["id"])
+            world["panes"] = [pane("w15:p5", "idle"),
+                              pane("w15:p9", "working")]
+            return True, "w15:p9", None
+
+        def stamped():
+            return dict(snap_of(list(world["panes"])),
+                        **{ts.TAKEN_AT: time.time()})
+
+        def run_b():
+            in_a.wait(5)
+            b_waiting.set()
+            ts.run_tick(self.store, now=NOW + 60, snap=stamped,
+                        capacity=cap_of(), launcher=launcher)
+        b = threading.Thread(target=run_b)
+        b.start()
+        ts.run_tick(self.store, now=NOW + 60, snap=stamped,
+                    capacity=cap_of(), launcher=launcher)
+        b.join(10)
+        return saved, sent
+
+    def test_overlapping_tick_never_ends_a_fresh_launch(self):
+        saved, sent = self.two_ticks()
+        self.assertEqual(sent, [saved["id"]])
+        row = self.row(saved)
+        self.assertEqual(row["state"], ts.RUNNING)
+        self.assertIsNone(row.get("failure"))
+
+    def test_poll_snapshot_from_before_the_launch_is_no_evidence(self):
+        self.with_timer()
+        saved = self.add()
+        before = dict(snap_of([]), **{ts.TAKEN_AT: time.time() - 5})
+        self.tick(snap=snap_of([]), now=NOW + 60, launcher=rec_launcher())
+        self.assertEqual(self.row(saved)["state"], ts.RUNNING)
+        self.assertEqual(ts.reconcile(self.store, NOW + 61, before), 0)
+        self.assertEqual(self.row(saved)["state"], ts.RUNNING)
+        # a snapshot asked for after it IS evidence
+        after = dict(snap_of([]), **{ts.TAKEN_AT: time.time() + 1})
+        self.assertEqual(ts.reconcile(self.store, NOW + 62, after), 1)
+        self.assertEqual(self.row(saved)["failure"], "session ended")
+
+    def test_two_tasks_for_one_pane_are_not_sent_together(self):
+        self.with_timer()
+        target = {"kind": "existing", "pane": "w15:p5", "harness": "pi"}
+        a = self.add(target=target, prompt="first")
+        b = self.add(target=target, prompt="second")
+        log = []
+        self.tick(snap=snap_of([pane("w15:p5", "idle")]), now=NOW + 60,
+                  launcher=rec_launcher(pane="w15:p5", log=log))
+        self.assertEqual(len(log), 1)
+        states = sorted([self.row(a)["state"], self.row(b)["state"]])
+        self.assertEqual(states, sorted([ts.READY, ts.RUNNING]))
+
+    def test_tick_without_herdr_changes_nothing(self):
+        self.with_timer()
+        saved = self.add()
+        summary, err = ts.run_tick(self.store, now=NOW + 60,
+                                   snap=lambda: None,
+                                   launcher=rec_launcher())
+        self.assertEqual((summary, err), (None, ts.E_NO_HERDR))
+        self.assertEqual(self.row(saved)["state"], ts.QUEUED)
 
 
 # ---------------------------------------------------------------------

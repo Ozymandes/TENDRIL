@@ -6,9 +6,9 @@
 </h1>
 
 <p align="center">
-  <a href="docs/V0.3.3.md"><picture>
+  <a href="https://github.com/Ozymandes/TENDRIL/releases/latest"><picture>
     <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/rail-mobile.svg">
-    <img src="docs/assets/readme/nocturne/rail.svg" alt="TENDRIL / Nocturne · Android + Linux · MIT license · v0.3.3 release candidate">
+    <img src="docs/assets/readme/nocturne/rail.svg" alt="TENDRIL / Nocturne · Android + Linux · MIT license · v0.3.3">
   </picture></a>
 </p>
 
@@ -25,8 +25,6 @@ The work stays on your computers. The freedom goes with you.
 Built around Herdr, SSH, Termux and the tools developers already trust, TENDRIL isn't another place for your agents to live. It's a better way to stay connected to the work they're doing.
 
 No reconstructed conversations. No competing mobile workspace. Just the real session, right where you left it.
-
-> **Status.** These pages show **v0.3.3**, code name Nocturne: a release candidate, not published yet. The commands under [Install](#install) install the current release, **v0.2.6**, which has the earlier interface. [What v0.3.3 brings, and what it was tested on](docs/V0.3.3.md).
 
 ## The instrument
 
@@ -112,7 +110,7 @@ When you return, execution history shows what actually happened: what ran, what 
 | Run by a systemd user timer | ✓ | ✓ |
 | Run by `tendril keep`, where there is no systemd | – | ✓ |
 
-Something on the host has to run the scheduler. Where nothing does, a v0.3.3 host says so and offers no scheduling.
+Something on the host has to run the scheduler. Where nothing does, a v0.3.3 host says so and offers no scheduling. [Servers and containers](docs/HEADLESS.md).
 
 <details>
 <summary><b>What ran, and what did not</b></summary>
@@ -287,9 +285,9 @@ tendril --pair
 
 Open TENDRIL Link and scan. Android asks once for notifications and once to let TENDRIL Link run commands through Termux.
 
-This installs v0.2.6. Both scripts end in the ordinary `tendril install`, which you can run again at any time to check or repair a machine. On a server with systemd, also run `sudo loginctl enable-linger $USER`, so that the scheduler keeps running after you log out.
+This installs v0.3.3. Both scripts end in the ordinary `tendril install`, which you can run again at any time to check or repair a machine. On a server with systemd, also run `sudo loginctl enable-linger $USER`, so that the scheduler keeps running after you log out.
 
-Guides: [step by step](docs/TENDRIL-SETUP-GUIDE.md) · [Android](docs/ANDROID.md) · [macOS](docs/MACOS.md) · [iPhone and iPad with Blink](docs/IOS_BLINK.md)
+Guides: [step by step](docs/TENDRIL-SETUP-GUIDE.md) · [Android](docs/ANDROID.md) · [servers and containers](docs/HEADLESS.md) · [macOS](docs/MACOS.md) · [iPhone and iPad with Blink](docs/IOS_BLINK.md)
 
 ### What works where
 
@@ -297,13 +295,13 @@ Guides: [step by step](docs/TENDRIL-SETUP-GUIDE.md) · [Android](docs/ANDROID.md
 |---|:---:|:---:|:---:|
 | Sessions, Topology, Dossier, exact entry | ✓ | ✓ | terminal only |
 | Capacity | ✓ | ✓ | – |
-| Scheduling, guardian, notifications | ✓ | v0.3.3, with `tendril keep` | notifications |
+| Scheduling, guardian, notifications | ✓ | with `tendril keep` | notifications |
 
 Agents: Pi, Claude Code and Codex, with the detail each of them records. Quota windows appear only for providers that report them, and only after you switch that source on. There is no TENDRIL Link for iOS; the terminal console works from any SSH client.
 
 ### Adding a machine
 
-One phone, up to eight computers. This needs v0.3.3 on the phone and on the host.
+One phone, up to eight computers.
 
 ```sh
 tendril pair                 # on the machine itself, at its keyboard or over SSH
@@ -316,7 +314,7 @@ For a server behind a jump host you are authorized to use, the second form reads
 
 ### Updating, and going back
 
-`tendril --upgrade` fast-forwards a clean checkout and leaves your configuration and notification topic as they are. TENDRIL Link learns from its host that a newer build is there and installs it over the old one, with its pairings kept. Android refuses to put an older build over a newer one.
+`tendril --upgrade` fast-forwards a clean checkout and leaves your configuration and notification topic as they are. TENDRIL Link learns from its host that a newer build is there and installs it over the old one, with its pairings kept. [Updating and going back](docs/UPGRADE.md).
 
 ## Security
 
@@ -324,7 +322,7 @@ TENDRIL lives inside the trust you already have: your SSH keys, your user accoun
 
 - **The phone can ask, not command.** The app sends a fixed set of verbs as argument lists. Every argument is checked on the phone and again on the host. No field becomes a shell command.
 - **The app holds no SSH key.** Termux does, and it makes the connection.
-- **Every machine is its key.** The key in the pairing code is compared with the one that answers. From v0.3.3, a key that changes later makes the phone withhold that host's data and say why.
+- **Every machine is its key.** The key in the pairing code is compared with the one that answers. A key that changes later makes the phone withhold that host's data and say why.
 - **Treat a pairing code like a password.** It never contains a private key, but it lets a phone in while it is valid.
 - **Updates are pinned.** The app checks package, version and signing certificate before it hands a build to Android, and Android asks you.
 - **The phone cannot stop Herdr**, and the guardian never restarts it by itself. Both are for a person at the machine.
@@ -348,7 +346,7 @@ In the console `?` lists the keys. In a session, **Alt+D** detaches and leaves i
 
 **Under the surface.** The host is standard-library Python and a little shell, with no database. It answers the phone with one document. [Architecture](docs/ARCHITECTURE.md) · [the contract between phone and host](docs/LINK-CONTRACT-0.2.md) · [deep links](docs/DEEPLINK.md) · [changelog](CHANGELOG.md)
 
-**Evidence.** [What v0.3.3 was tested on](docs/V0.3.3.md), check by check, with what was not run. Every screen on this page is an unretouched capture of the v0.3.3 candidate on the Android emulator with synthetic sessions: [provenance](docs/assets/readme/nocturne/PROVENANCE.md).
+**Evidence.** [What v0.3.3 was tested on](docs/V0.3.3.md), check by check, with what was not run. Every screen on this page is an unretouched capture of v0.3.3 on the Android emulator with synthetic sessions: [provenance](docs/assets/readme/nocturne/PROVENANCE.md).
 
 ## Contributing
 

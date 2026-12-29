@@ -19,14 +19,43 @@ cache_read is EMITTED SEPARATELY (labelled on the wire) so a UI can
 show it — never folded into the headline silently:
 - claude (JSONL message.usage): input_tokens + output_tokens +
   cache_creation_input_tokens; cache_read_input_tokens → cache_read;
-- codex (rollout token_count): input_tokens - cached_input_tokens +
-  output_tokens; cached_input_tokens → cache_read (cumulative totals
-  are differenced field-wise);
+- codex (rollout token_count): input_tokens − cached_input_tokens +
+  output_tokens + cache_write_input_tokens (v0.3.1: cache writes are
+  mapped; measured rollouts satisfy total = in + out + cache_write, so
+  the write is separate from input — before this fix it silently read
+  0); cached_input_tokens → cache_read (cumulative totals are
+  differenced field-wise);
 - pi (message.usage): input + output + cacheWrite; cacheRead →
   cache_read; reasoning is part of output where reported separately,
   never added.
 A usage object that lacks the fields its definition needs is skipped,
 never approximated.
+
+Session attribution (v0.3.1): each per-file entry also carries a stable
+session key (sha256 over the provider-native session id, first 16 hex —
+the raw id never persists), the session cwd (host-side only, never the
+wire's business unless a pane is live), first/last activity stamps and
+the live-pane stamp (pane_id + workspace id + a forward workspace
+ledger, recorded only when a pane with that session is listed — history
+is never back-filled). Pi fork files replay their parent's transcript
+WITH usage attached: usage-bearing assistant messages carry a stable
+`id`, and a fork skips every id already counted in its parent file
+(bounded rolling set, PI_IDS_CAP newest ids), so replay is counted
+exactly once while the fork's genuinely new messages stay its own
+spend. Pi run-* children are separate API spend (no id overlap) and are
+summed as-is. Claude Code sidechain transcripts (<sessionId>/subagents/)
+are outside the scan glob and stay EXCLUDED (labelled, not hidden).
+
+Fork lineage (v0.3.1 r2): dedup walks the WHOLE ancestor chain
+(grandparent → fork → fork-of-fork …, depth ≤ PI_LINEAGE_DEPTH = 8),
+following header parentSession ids; each generation records exactly its
+own NEW ids, so the union of the chain's sets is precisely the inherited
+mass and the deepest fork counts only its genuinely new messages. Past
+the depth cap the entry is flagged `dedup_capped` and the usage export
+reports it in `unattributed.reasons` — an explicit signal, never a
+silent double count. Cold-evicted ancestors drop their id sets (see
+tombstones): such a link degrades to counted-once-per-file behaviour
+(documented).
 
 By-model fidelity (§12): `by_model` covers EXACTLY the same 7 host-local
 days as `tokens_by_day` (`by_model_window_days: 7`) — models a harness
@@ -73,6 +102,12 @@ and a byte offset, so each call reads only appended bytes. A wall-clock
 budget covers all files per call; files past it advance on the next call.
 The last assembled section is cached too, so `snapshot_section()` serves it
 instantly while refresh work continues in the background of later calls.
+Full accumulator entries are bounded (MAX_CACHE_ENTRIES = 4096 ≥ the
+discovery cap): a host with more transcript files than that collapses its
+long-cold files (> 30 days untouched, COLD_AFTER_S) to tiny tombstones
+{size, mtime, final per-day totals} so a steady pass does ZERO reads for
+them; a warm-up resumes from the same offsets (per-model attribution of
+the cold history is not rebuilt).
 
 Network adapters (`claude_oauth`, `codex_wham`, `zai_quota`) are default OFF;
 `tendril capacity enable <id>` opts in (~/.config/tendril/capacity.json).
@@ -85,12 +120,15 @@ stays the manual backstop.
 
 Stdlib only; every failure mode degrades to "no data" — never an error.
 """
+import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 import urllib.error
@@ -117,7 +155,14 @@ BACKOFF_BASE_S = NET_MIN_S  # first failure waits one min interval
 BACKOFF_CAP_S = 6 * 3600    # ... doubling, capped
 LOCAL_STALE_S = 6 * 3600    # local window sample older than this: unknown
 NET_STALE_S = 1800          # network window sample older than this: unknown
-MAX_CACHE_ENTRIES = 1024
+MAX_CACHE_ENTRIES = 4096
+MAX_TOMBSTONES = 2048            # cold files kept as tiny summaries: no
+#                                rescans of unchanged files, ever (a
+#                                warm-up resumes from the same offsets)
+COLD_AFTER_S = 30 * 86400        # files untouched this long sit outside
+#                                the usage window; their full accumulators
+#                                (per-model buckets, id sets) collapse to
+#                                a tombstone {size, mtime, final totals}
 MAX_FILES = 4096
 HUGE_LINE = 256 * 1024      # above this: regex windows instead of json.loads
 HEAD_BYTES = 512
@@ -130,10 +175,26 @@ PRESSURE_PCT, CRITICAL_PCT, EXHAUSTED_PCT = 70.0, 90.0, 98.0
 # bumped whenever token accounting or window semantics change (the cache
 # holds per-file accumulators; a definition change must not be mixed with
 # numbers accumulated under the old definition)
-ACC_VERSION = 5               # 5: provider discovery sightings are cached
-#                             separately from adapter metrics; v4 token
-#                             accounting remains unchanged. Old caches rebuild
-#                             so identities cannot inherit stale assumptions.
+ACC_VERSION = 6               # 6: codex cache_write_input_tokens mapped
+#                             into the headline (was silently 0) and pi
+#                             fork replay deduped by message id — old
+#                             caches rebuild so no double count survives.
+PI_IDS_CAP = 8192             # bounded rolling set of counted pi message
+#                             ids per session file (fork-replay dedup);
+#                             a fork replaying usage beyond a parent's
+#                             newest PI_IDS_CAP counted ids may still
+#                             double count that old tail — documented,
+#                             bounded degradation.
+PI_LINEAGE_DEPTH = 8          # dedup walks the WHOLE ancestor chain
+#                             (grandparent → fork → fork-of-fork …) up to
+#                             this many generations, unioning each
+#                             ancestor's counted-id set — every generation
+#                             records exactly its own NEW ids, so the
+#                             union is precisely the inherited mass. Past
+#                             the depth cap the entry is flagged
+#                             dedup_capped and the export says so (an
+#                             explicit signal, never a silent double
+#                             count).
 MDAY_KEEP_DAYS = 35           # per-model day buckets kept in the cache
 #                             (7 emitted; 35 bounds growth across idle
 #                             months while leaving prune headroom)
@@ -439,6 +500,44 @@ def _model_add(mday, model, ts, comp):
             per.pop(old, None)
 
 
+# v0.3.3 sub-daily consumption: every usage record carries its own time, so
+# spend is also kept in 15-minute slots of absolute time (every UTC offset
+# in use is a multiple of 15 min, so slots line up with any local clock).
+# A record counts in the slot its call FINISHED in — that is what the
+# transcripts stamp. Recent only: the daily buckets stay the long record.
+SLOT_S = 900
+SLOT_KEEP_S = 8 * 86400
+
+
+def _slot_add(agg, model, ts, comp):
+    """Same guard as _day_add, so slots and days always cover the same
+    records. An unnamed model is kept under "" — never guessed."""
+    if ts is None or not comp or not comp.get("tok") or "in" not in comp:
+        return
+    per = agg.setdefault("slots", {}).setdefault(
+        str(model)[:120] if model else "", {})
+    k = str(int(ts) // SLOT_S)
+    b = per.setdefault(k, [0, 0, 0, 0])
+    for i, c in enumerate(("in", "out", "cw", "cr")):
+        b[i] += int(comp.get(c) or 0)
+
+
+def _prune_slots(agg, now):
+    slots = agg.get("slots")
+    if not isinstance(slots, dict):
+        return
+    first = (int(now) - SLOT_KEEP_S) // SLOT_S
+    for model in list(slots):
+        per = slots[model]
+        if isinstance(per, dict):
+            for k in [k for k in per if not k.isdigit() or int(k) < first]:
+                per.pop(k)
+        if not per:
+            slots.pop(model)
+    if not slots:
+        agg.pop("slots")
+
+
 def _prune_days(days, today):
     for date in [d for d in days if d > today]:
         days.pop(date, None)
@@ -463,11 +562,14 @@ def _prune_cache_mdays(cache, now):
     for e in (cache.get("files") or {}).values():
         if not isinstance(e, dict):
             continue
+        _prune_slots(e, now)
         if isinstance(e.get("mday"), dict):
             _prune_mday(e["mday"], cutoff)
         provs = e.get("prov")
         if isinstance(provs, dict):
             for agg in provs.values():
+                if isinstance(agg, dict):
+                    _prune_slots(agg, now)
                 if isinstance(agg, dict) \
                         and isinstance(agg.get("mday"), dict):
                     _prune_mday(agg["mday"], cutoff)
@@ -529,9 +631,13 @@ def _cl_note_429(d, entry, ts, now):
                          "observed_at": seen}
 
 
-def _cl_obj(d, entry, now):
+def _cl_obj(d, entry, now, path=None, parent_ids=None):
     if d.get("type") != "assistant":
         return
+    if entry.get("cwd") is None:
+        cwd = d.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            entry["cwd"] = cwd[:512]        # host-side only; never the wire
     ts = _iso_to_epoch(d.get("timestamp"))
     m = d.get("message")
     if not isinstance(m, dict):
@@ -540,9 +646,10 @@ def _cl_obj(d, entry, now):
     if isinstance(u, dict):
         comp = _cl_usage_numbers(u)
         if comp and comp.get("tok"):
-            entry["last_ts"] = max(entry.get("last_ts") or 0, ts or 0)
+            _note_ts(entry, ts)
             _day_add(entry["days"], ts, comp)
             _model_add(entry["mday"], m.get("model"), ts, comp)
+            _slot_add(entry, m.get("model"), ts, comp)
 
 
 def _cl_huge(raw, entry, now):
@@ -558,12 +665,12 @@ def _cl_huge(raw, entry, now):
                      int(m_cw.group(1)) if m_cw else 0,
                      int(m_cr.group(1)) if m_cr else 0)
         if comp["tok"]:                    # cache reads excluded
-            entry["last_ts"] = max(entry.get("last_ts") or 0, ts or 0)
+            _note_ts(entry, ts)
             _day_add(entry["days"], ts, comp)
             mm = _RE_CL_MODEL.search(raw[:HEAD_BYTES])
-            _model_add(entry["mday"],
-                       mm.group(1).decode("utf-8", "replace") if mm else None,
-                       ts, comp)
+            model = mm.group(1).decode("utf-8", "replace") if mm else None
+            _model_add(entry["mday"], model, ts, comp)
+            _slot_add(entry, model, ts, comp)
     if b'"quotaLimits"' in raw:
         win = _at_win(raw, b'"quotaLimits"')
         resets = _RE_CL_RESETSAT.search(win)
@@ -584,7 +691,7 @@ def _cl_huge(raw, entry, now):
                         "observed_at": seen}
 
 
-def _cl_line(raw, entry, now):
+def _cl_line(raw, entry, now, path=None, parent_ids=None):
     if len(raw) > HUGE_LINE:
         _cl_huge(raw, entry, now)
         return
@@ -603,6 +710,7 @@ def _cl_line(raw, entry, now):
 # ---------- codex rollout (sessions/YYYY/MM/DD/rollout-*.jsonl) ----------
 _RE_CX_IN = re.compile(rb'"input_tokens":(\d{1,12})')
 _RE_CX_CACHED = re.compile(rb'"cached_input_tokens":(\d{1,12})')
+_RE_CX_CW = re.compile(rb'"cache_write_input_tokens":(\d{1,12})')
 _RE_CX_OUT = re.compile(rb'"output_tokens":(\d{1,12})')
 _RE_CX_USED = re.compile(rb'"used_percent":(\d{1,3}(?:\.\d+)?)')
 _RE_CX_RESET = re.compile(rb'"resets_at":("?[^,"}]{1,40}"?)')
@@ -613,15 +721,20 @@ _RE_CX_PLAN = re.compile(rb'"plan_type":"([A-Za-z0-9._-]{1,32})"')
 
 def _cx_turn(u):
     """codex token components for one API call: billable = input − cached
-    + output (cached input is a cache READ — separate, never in the
-    headline, module docstring). None without input/output fields."""
+    + output + cache_write (measured rollouts satisfy total = in + out +
+    cache_write, so the write is separate from input; v0.3.1 maps it —
+    it silently read 0 before). Cached input is a cache READ — separate,
+    never in the headline, module docstring. None without input/output
+    fields."""
     i = _num(u.get("input_tokens"))
     c = _num(u.get("cached_input_tokens"))
     o = _num(u.get("output_tokens"))
+    w = _num(u.get("cache_write_input_tokens"))
     if i is None and o is None:
         return None
     cached = int(c or 0)
-    return _comp(max(0, int(i or 0) - cached), int(o or 0), 0, cached)
+    return _comp(max(0, int(i or 0) - cached), int(o or 0),
+                 max(0, int(w or 0)), cached)
 
 
 def _cx_window(rec, now, ts, entry):
@@ -661,7 +774,38 @@ def _cx_window(rec, now, ts, entry):
         entry["limit"] = {"windows": out, "observed_at": seen, "plan": plan}
 
 
-def _cx_obj(d, entry, now):
+def _cx_meta(raw, entry):
+    """Codex session_meta: the native session id (hashed immediately) and
+    the cwd (host-side only). Present in the first lines of every rollout."""
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return
+    p = d.get("payload")
+    if not isinstance(p, dict) or p.get("type") != "session_meta":
+        return
+    if entry.get("session_key") is None:
+        sid = p.get("id") or p.get("session_id")
+        if isinstance(sid, str) and sid:
+            entry["session_key"] = _session_key(sid)
+    if entry.get("cwd") is None:
+        cwd = p.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            entry["cwd"] = cwd[:512]
+
+
+def _cx_turn_context(raw, entry):
+    """The model of the calls that follow (codex names it once per turn)."""
+    try:
+        p = json.loads(raw).get("payload")
+    except Exception:
+        return
+    model = p.get("model") if isinstance(p, dict) else None
+    if isinstance(model, str) and model:
+        entry["cx_model"] = model[:120]
+
+
+def _cx_obj(d, entry, now, path=None, parent_ids=None):
     if d.get("type") != "event_msg":
         return
     p = d.get("payload")
@@ -678,20 +822,24 @@ def _cx_obj(d, entry, now):
         elif isinstance(total, dict):
             cur = {"in": int(_num(total.get("input_tokens")) or 0),
                    "cached": int(_num(total.get("cached_input_tokens")) or 0),
-                   "out": int(_num(total.get("output_tokens")) or 0)}
+                   "out": int(_num(total.get("output_tokens")) or 0),
+                   "cw": int(_num(total.get("cache_write_input_tokens")) or 0)}
             prev = entry.get("prev") if isinstance(entry.get("prev"), dict) \
                 else None
             if prev is not None:          # field-wise delta of the totals
                 d_in = cur["in"] - prev["in"]
                 d_c = cur["cached"] - prev["cached"]
                 d_out = cur["out"] - prev["out"]
+                d_cw = cur["cw"] - prev["cw"]
                 if 0 <= d_in < 10 ** 9 and 0 <= d_c <= d_in \
-                        and 0 <= d_out < 10 ** 9:
-                    comp = _comp(max(0, d_in - d_c), d_out, 0, d_c)
+                        and 0 <= d_out < 10 ** 9 and 0 <= d_cw < 10 ** 9:
+                    comp = _comp(max(0, d_in - d_c), d_out, d_cw, d_c)
             entry["prev"] = cur           # first sight only seeds the delta
         if comp and comp.get("tok"):
-            entry["last_ts"] = max(entry.get("last_ts") or 0, ts or 0)
+            _note_ts(entry, ts)
             _day_add(entry["days"], ts, comp)
+            _model_add(entry["mday"], entry.get("cx_model"), ts, comp)
+            _slot_add(entry, entry.get("cx_model"), ts, comp)
     _cx_window(p.get("rate_limits"), now, ts, entry)
 
 
@@ -701,13 +849,17 @@ def _cx_huge(raw, entry, now):
         win = _at_win(raw, b'"last_token_usage"')
         mi, mc, mo = (_RE_CX_IN.search(win), _RE_CX_CACHED.search(win),
                       _RE_CX_OUT.search(win))
+        mw = _RE_CX_CW.search(win)
         if mi is not None or mo is not None:
             cached = int(mc.group(1)) if mc else 0
             comp = _comp(max(0, int(mi.group(1) if mi else 0) - cached),
-                         int(mo.group(1)) if mo else 0, 0, cached)
+                         int(mo.group(1)) if mo else 0,
+                         int(mw.group(1)) if mw else 0, cached)
             if comp["tok"]:
-                entry["last_ts"] = max(entry.get("last_ts") or 0, ts or 0)
+                _note_ts(entry, ts)
                 _day_add(entry["days"], ts, comp)
+                _model_add(entry["mday"], entry.get("cx_model"), ts, comp)
+                _slot_add(entry, entry.get("cx_model"), ts, comp)
     if b'"rate_limits"' in raw:
         at = raw.find(b'"rate_limits"')
         win = raw[at:at + 2 * WINDOW_BYTES]
@@ -740,9 +892,15 @@ def _cx_huge(raw, entry, now):
                                   "observed_at": seen, "plan": plan}
 
 
-def _cx_line(raw, entry, now):
+def _cx_line(raw, entry, now, path=None, parent_ids=None):
     if len(raw) > HUGE_LINE:
         _cx_huge(raw, entry, now)
+        return
+    if b'"session_meta"' in raw and (entry.get("cwd") is None
+                                     or entry.get("session_key") is None):
+        _cx_meta(raw, entry)
+    if b'"turn_context"' in raw[:400]:
+        _cx_turn_context(raw, entry)
         return
     if b'"token_count"' in raw:
         try:
@@ -767,6 +925,152 @@ _RE_ISO_TS = re.compile(rb'"timestamp":"([0-9T:.+\-Z]{10,40})"')
 _NON_PROVIDER_ROUTES = {"optollm"}
 
 
+def _session_key(native):
+    """Stable wire-safe session key: sha256 over the provider-native
+    session id, first 16 hex. The raw id never reaches the cache or the
+    wire (privacy contract)."""
+    if not isinstance(native, str) or not native:
+        return None
+    return hashlib.sha256(native.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _note_ts(entry, ts):
+    """Track first + last activity (epoch seconds) for a session entry."""
+    if not ts:
+        return
+    if ts > (entry.get("last_ts") or 0):
+        entry["last_ts"] = ts
+    first = entry.get("first_ts") or 0
+    if not first or ts < first:
+        entry["first_ts"] = ts
+
+
+def _pi_note_id(entry, mid):
+    """Record a counted usage-bearing message id (fork-replay dedup).
+    Bounded: when the set passes PI_IDS_CAP the OLDEST ids are dropped
+    (insertion order = scan order), so the newest PI_IDS_CAP counted ids
+    always stay dedup-able. Only the hash-free in-memory set of the raw
+    ids' HASHES would be wrong here — these are the raw ids; they are
+    message ids (not secrets) and they never leave the cache: the wire
+    export carries only token aggregates."""
+    ids = entry.get("ids")
+    if not isinstance(ids, dict):
+        ids = entry["ids"] = {}
+    ids[mid] = None
+    if len(ids) > PI_IDS_CAP:
+        for k in list(ids)[:len(ids) - PI_IDS_CAP]:
+            ids.pop(k, None)
+
+
+def _pi_replayed(entry, mid, parent_ids):
+    """True when this exact usage-bearing message was already counted in
+    ANY ancestor file of a fork (full lineage, oldest first): skip it so a
+    fork counts only its genuinely new spend. `parent_ids` is the ordered
+    list of the ancestors' counted-id sets; the entry's own set guards
+    against in-file re-counts."""
+    if parent_ids:
+        for ids in parent_ids:
+            if mid in ids:
+                return True
+    ids = entry.get("ids")
+    return isinstance(ids, dict) and mid in ids
+
+
+def _pi_peek_header(path, entry):
+    """Read ONLY the first line of a not-yet-scanned pi file to learn its
+    session id and parentSession (fork lineage) before scheduling: the
+    scan itself parses the same header later. Once per file, ever — the
+    result persists on the entry; files without a header set peeked so
+    they are not re-read every call."""
+    entry["peeked"] = True
+    try:
+        with open(path, "rb") as f:
+            raw = f.readline(HUGE_LINE)
+    except OSError:
+        return
+    if raw:
+        _pi_header(raw, entry)
+
+
+def _pi_lineage_sets(entries, rp, by_key, depth=None, entry=None):
+    """(sets, capped): the ancestor chain's counted-id sets, oldest
+    first. Hops follow header parentSession ids (each generation records
+    exactly its own NEW ids, so the union is exactly the inherited mass);
+    the first hop falls back to the structural <stem>/forks/ → <stem>.jsonl
+    parent when a header parent is unknown. `capped` means the chain
+    continues beyond PI_LINEAGE_DEPTH — replay from those deeper
+    generations may double count, and the caller flags the entry
+    (dedup_capped) rather than staying silent. `by_key` maps session_key
+    → realpath, built once per scan pass by the caller (updated as
+    entries land). `entry` is the file being scheduled (it is not in
+    `entries` yet — its header-derived parent_key comes from the peek)."""
+    if depth is None:
+        depth = PI_LINEAGE_DEPTH
+    sets = []
+    cur = rp
+    hops = 0
+    capped = False
+    while hops < depth:
+        cur_e = entry if (cur == rp and entry is not None) \
+            else entries.get(cur)
+        nxt = None
+        if isinstance(cur_e, dict) and cur_e.get("parent_key"):
+            nxt = by_key.get(cur_e["parent_key"])
+        if nxt is None and hops == 0:
+            nxt = _pi_family_parent(cur)   # structural first hop
+        if not nxt or nxt == cur or nxt not in entries:
+            break
+        pe = entries[nxt]
+        ids = pe.get("ids")
+        if isinstance(ids, dict) and ids:
+            sets.append(ids)
+        hops += 1
+        if hops >= depth:
+            has_further = (isinstance(pe, dict)
+                           and (pe.get("parent_key")
+                                or _pi_family_parent(nxt)))
+            if has_further and nxt in entries:
+                capped = True
+        cur = nxt
+    return sets, capped
+
+
+def _pi_family_parent(path):
+    """Realpath of a fork's parent session file, from the pi layout only:
+    forks live at <slug>/<stem>/forks/<name>.jsonl, so the parent file is
+    <slug>/<stem>.jsonl (the session the fork replayed). Run-* children
+    (<slug>/<stem>/<runId>/run-*/session.jsonl) are separate API spend —
+    no dedup parent for them (None)."""
+    if not path:
+        return None
+    parts = path.rsplit(os.sep, 2)
+    if len(parts) < 3 or parts[-2] != "forks":
+        return None
+    return parts[-3] + ".jsonl"
+
+
+def _pi_header(raw, entry):
+    """Pi session header ({type:"session"}): the native session id is
+    hashed immediately and the cwd captured (host-side only). One line,
+    parsed once per entry."""
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return
+    if not isinstance(d, dict) or d.get("type") != "session":
+        return
+    if entry.get("session_key") is None:
+        entry["session_key"] = _session_key(d.get("id"))
+    if entry.get("parent_key") is None:
+        entry["parent_key"] = _session_key(d.get("parentSession"))
+    cwd = d.get("cwd")
+    if entry.get("cwd") is None and isinstance(cwd, str) and cwd:
+        entry["cwd"] = cwd[:512]
+
+
+_RE_PI_ID = re.compile(rb'"id":"([^"\\]{1,80})"')
+
+
 def _capacity_pid(pid):
     """Canonical provider id for a harness token. Routes without an
     observable upstream are omitted; known aliases use the registry; future
@@ -779,42 +1083,56 @@ def _capacity_pid(pid):
 def _pi_prov_new(entry, pid):
     prov = entry["prov"]
     agg = prov.get(pid)
-    if not isinstance(agg, dict) or not isinstance(agg.get("days"), dict) \
-            or not isinstance(agg.get("mday"), dict):
+    if not isinstance(agg, dict) or not isinstance(agg.get("days"), dict):
         agg = {"days": {}, "mday": {}, "cost_known": False}
         prov[pid] = agg
+    if not isinstance(agg.get("mday"), dict):
+        agg["mday"] = {}          # tombstone warm-up: keep the day totals
     return agg
 
 
-def _pi_line(raw, entry, now):
+def _pi_line(raw, entry, now, path=None, parent_ids=None):
     if len(raw) > HUGE_LINE:
         ts_ms = _RE_PI_MS_TS.search(raw[:HEAD_BYTES])
         ts = float(ts_ms.group(1)) / 1000.0 if ts_ms else None
         if b'"usage"' in raw:
-            at = raw.find(b'"usage"')
-            win = raw[at:at + WINDOW_BYTES]
-            nums = [_RE_PI_IN.search(win), _RE_PI_OUT.search(win),
-                    _RE_PI_CW.search(win)]   # input + output + cacheWrite
-            if any(nums):
-                m_cr = _RE_PI_CR.search(win)
-                comp = _comp(int(nums[0].group(1)) if nums[0] else 0,
-                             int(nums[1].group(1)) if nums[1] else 0,
-                             int(nums[2].group(1)) if nums[2] else 0,
-                             int(m_cr.group(1)) if m_cr else 0)
-                if comp["tok"]:          # cache reads excluded
-                    pm = _RE_PI_PROV.search(raw[:HEAD_BYTES])
-                    mm = _RE_PI_MODEL.search(raw[:HEAD_BYTES])
-                    pid = _capacity_pid(_sanitize_id(
-                        pm.group(1).decode("utf-8", "replace"))) if pm else None
-                    if pid:
-                        agg = _pi_prov_new(entry, pid)
-                        entry["last_ts"] = max(entry.get("last_ts") or 0,
-                                               ts or 0)
-                        _day_add(agg["days"], ts, comp)
-                        _model_add(agg["mday"],
-                                   mm.group(1).decode("utf-8", "replace")
-                                   if mm else None, ts, comp)
+            mid = None
+            mm_id = _RE_PI_ID.search(raw[:HEAD_BYTES])
+            if mm_id:
+                mid = mm_id.group(1).decode("utf-8", "replace")
+            replayed = mid is not None and _pi_replayed(entry, mid,
+                                                        parent_ids)
+            if not replayed:
+                at = raw.find(b'"usage"')
+                win = raw[at:at + WINDOW_BYTES]
+                nums = [_RE_PI_IN.search(win), _RE_PI_OUT.search(win),
+                        _RE_PI_CW.search(win)]   # input + output + cacheWrite
+                if any(nums):
+                    m_cr = _RE_PI_CR.search(win)
+                    comp = _comp(int(nums[0].group(1)) if nums[0] else 0,
+                                 int(nums[1].group(1)) if nums[1] else 0,
+                                 int(nums[2].group(1)) if nums[2] else 0,
+                                 int(m_cr.group(1)) if m_cr else 0)
+                    if comp["tok"]:          # cache reads excluded
+                        pm = _RE_PI_PROV.search(raw[:HEAD_BYTES])
+                        mm = _RE_PI_MODEL.search(raw[:HEAD_BYTES])
+                        pid = _capacity_pid(_sanitize_id(
+                            pm.group(1).decode("utf-8", "replace"))) if pm else None
+                        if pid:
+                            agg = _pi_prov_new(entry, pid)
+                            _note_ts(entry, ts)
+                            _day_add(agg["days"], ts, comp)
+                            model = mm.group(1).decode(
+                                "utf-8", "replace") if mm else None
+                            _model_add(agg["mday"], model, ts, comp)
+                            _slot_add(agg, model, ts, comp)
+                            if mid is not None:
+                                _pi_note_id(entry, mid)  # COUNTED ids only
         return
+    if (b'"type":"session"' in raw or b'"type": "session"' in raw) \
+            and (entry.get("cwd") is None
+                 or entry.get("session_key") is None):
+        _pi_header(raw, entry)
     if b'"usage"' not in raw:
         return
     try:
@@ -843,15 +1161,23 @@ def _pi_line(raw, entry, now):
         return                              # not derivable: skip, never guess
     comp = _comp(int(parts[0] or 0), int(parts[1] or 0), int(parts[2] or 0),
                  int(_num(u.get("cacheRead")) or 0))   # reads separate
+    if not comp["tok"]:
+        return
+    mid = d.get("id")
+    mid = mid if isinstance(mid, str) and mid else None
+    if mid is not None and _pi_replayed(entry, mid, parent_ids):
+        return                    # fork replay: the parent counted it
     c = u.get("cost")
     cost = _num(c.get("total")) if isinstance(c, dict) else None
     agg = _pi_prov_new(entry, pid)
     if cost is not None:
         agg["cost_known"] = True
-    if comp["tok"] > 0:
-        entry["last_ts"] = max(entry.get("last_ts") or 0, ts or 0)
-        _day_add(agg["days"], ts, comp, cost)
-        _model_add(agg["mday"], m.get("model"), ts, comp)
+    _note_ts(entry, ts)
+    _day_add(agg["days"], ts, comp, cost)
+    _model_add(agg["mday"], m.get("model"), ts, comp)
+    _slot_add(agg, m.get("model"), ts, comp)
+    if mid is not None:
+        _pi_note_id(entry, mid)
 
 
 def _rx_win(raw, rx, cap):
@@ -870,7 +1196,14 @@ _HANDLERS = {"claude": _cl_line, "codex": _cx_line, "pi": _pi_line}
 # ---------- incremental scan driver ----------
 def _fresh_entry(kind):
     base = {"kind": kind, "size": 0, "mtime": 0.0, "offset": 0,
-            "last_ts": 0, "days": {}, "mday": {}}
+            "last_ts": 0, "days": {}, "mday": {},
+            # session attribution (v0.3.1): stable key (hash16 of the
+            # provider-native id — the raw id is never stored), cwd
+            # (host-side only), first activity, live-pane stamp + forward
+            # workspace ledger (stamped by tendril_usage; never back-filled)
+            "session_key": None, "cwd": None, "first_ts": 0,
+            "pane_id": None, "ws": None, "ws_ledger": {},
+            "parent_key": None, "dedup_capped": False}
     if kind == "claude":
         base["r429"] = None
     elif kind == "codex":
@@ -878,6 +1211,7 @@ def _fresh_entry(kind):
         base["prev"] = None
     elif kind == "pi":
         base["prov"] = {}
+        base["ids"] = {}                  # counted message ids (dedup)
     return base
 
 
@@ -892,10 +1226,13 @@ def _valid_entry(entry, kind):
     return True
 
 
-def _scan(path, entry, kind, deadline, hard_deadline, now):
+def _scan(path, entry, kind, deadline, hard_deadline, now,
+          parent_ids=None):
     """Read only bytes past entry["offset"]; update accumulators in place.
     Truncation/rotation resets the entry. A partial final line is left for
-    the next call; progress is persisted even when the budget ends mid-file."""
+    the next call; progress is persisted even when the budget ends mid-file.
+    parent_ids: the parent file's counted-id set for a pi fork (replay
+    dedup) — None for every other file."""
     try:
         st = os.stat(path)
     except OSError:
@@ -906,6 +1243,13 @@ def _scan(path, entry, kind, deadline, hard_deadline, now):
     if size < entry.get("size", 0) or entry["offset"] > size:
         entry.clear()
         entry.update(_fresh_entry(kind))
+    if entry.get("tombstone") and entry.get("offset", 0) < size:
+        entry.pop("tombstone")                 # warm-up: a full entry again
+        entry.setdefault("mday", {})           # (tombstones drop it)
+    if entry.get("session_key") is None and kind == "claude":
+        stem = os.path.basename(path)      # claude: the file name IS the id
+        if stem.endswith(".jsonl"):
+            entry["session_key"] = _session_key(stem[:-len(".jsonl")])
     offset = entry["offset"]
     entry["size"], entry["mtime"] = size, mtime
     if offset == size:
@@ -924,7 +1268,7 @@ def _scan(path, entry, kind, deadline, hard_deadline, now):
                     break                    # writer mid-line: come back later
                 seen += 1
                 try:
-                    handle(raw, entry, now)
+                    handle(raw, entry, now, path, parent_ids)
                 except Exception:
                     pass                     # one bad line never kills a scan
                 pos += len(raw)
@@ -939,7 +1283,11 @@ def _scan(path, entry, kind, deadline, hard_deadline, now):
 
 
 def _discover(home):
-    """(realpath, kind) for every transcript worth scanning, hottest first."""
+    """(realpath, kind) for every transcript worth scanning, hottest first.
+    Pi fork files sort AFTER every non-fork file and — among themselves —
+    OLDEST first: a fork's ancestors must be scanned before it so the
+    full-lineage dedup can consult their counted-id sets (forks are cold
+    files; the budget's tail-cut sheds them first)."""
     pats = (
         (os.path.join(home, ".claude", "projects", "*", "*.jsonl"), "claude"),
         (os.path.join(home, ".codex", "sessions", "**", "rollout-*.jsonl"),
@@ -961,7 +1309,12 @@ def _discover(home):
                 continue
             if stat.S_ISREG(st.st_mode):
                 out.append((st.st_mtime, rp, kind))
-    out.sort(reverse=True)
+
+    def forked(t):
+        return t[2] == "pi" and _pi_family_parent(t[1]) is not None
+
+    out.sort(key=lambda t: (forked(t),
+                            t[0] if forked(t) else -t[0], t[1]))
     seen = set()
     files = []
     for mtime, rp, kind in out:
@@ -974,25 +1327,161 @@ def _discover(home):
     return files
 
 
+def _tombstone_of(entry):
+    """Collapse a fully-scanned, long-cold file's accumulator to a tiny
+    summary: {size, mtime, final per-day totals (+ pi per-provider days,
+    session/parent keys)}. The offset stays at EOF, so a steady pass does
+    ZERO reads for it; per-model buckets and message-id sets — the heavy
+    parts — are dropped (cold files sit outside the export window, so no
+    projection ever misses them; a warm-up keeps its day totals and
+    resumes incrementally, losing only the dropped per-model attribution
+    of its old history)."""
+    t = {"kind": entry.get("kind"), "size": entry.get("size", 0),
+         "mtime": entry.get("mtime", 0.0),
+         "offset": min(entry.get("offset", 0), entry.get("size", 0)),
+         "last_ts": entry.get("last_ts", 0),
+         "first_ts": entry.get("first_ts", 0),
+         "session_key": entry.get("session_key"),
+         "parent_key": entry.get("parent_key"),
+         "tombstone": True, "days": {}}
+    days = entry.get("days")
+    if isinstance(days, dict):
+        t["days"] = days
+    if entry.get("kind") == "pi":
+        prov = entry.get("prov")
+        if isinstance(prov, dict):
+            t["prov"] = {pid: {"days": agg.get("days") or {},
+                               "cost_known": False}
+                         for pid, agg in prov.items()
+                         if isinstance(agg, dict)}
+        t["days"] = {}
+    return t
+
+
+def _evict_full(entries, now):
+    """Bound the FULL accumulator entries. Coldest-first (mtime before
+    COLD_AFTER_S): cold files become tombstones — no rescan churn. When
+    they run out, fall back to the legacy oldest-inserted pop (hot files
+    keep their entries first)."""
+    fulls = sorted((e.get("mtime") or 0.0, rp)
+                   for rp, e in entries.items()
+                   if isinstance(e, dict) and not e.get("tombstone"))
+    over = len(fulls) - MAX_CACHE_ENTRIES
+    if over <= 0:
+        return
+    horizon = now - COLD_AFTER_S
+    victims = [rp for m, rp in fulls if 0 < m < horizon][:over]
+    for rp in victims:
+        entries[rp] = _tombstone_of(entries[rp])
+    over -= len(victims)
+    if over > 0:                              # legacy fallback: hot overflow
+        chosen = set(victims)
+        for _m, rp in fulls:
+            if over <= 0:
+                break
+            if rp not in chosen:
+                entries.pop(rp, None)
+                chosen.add(rp)
+                over -= 1
+
+
+def _unread(path, entry):
+    try:
+        return os.stat(path).st_size > (entry.get("offset") or 0)
+    except OSError:
+        return False
+
+
 def _scan_all(cache, deadline, hard_deadline, now, home):
     touched = False
+    behind = False                         # some bytes are still unread
     entries = cache.setdefault("files", {})
+    by_key = None                          # session_key → rp, built lazily
     for rp, kind in _discover(home):
         entry = entries.get(rp)
         if not _valid_entry(entry, kind):
             entry = _fresh_entry(kind)
         if _mono() > deadline:
             entries[rp] = entry               # keep its accumulators anyway
+            behind = behind or _unread(rp, entry)
             continue
+        parent_ids = None
+        if kind == "pi" and _pi_family_parent(rp):
+            # fork replay dedup (v0.3.1): learn parentSession first, then
+            # walk the WHOLE ancestor chain (bounded depth; capped chains
+            # flag the entry instead of silently double counting)
+            if entry.get("parent_key") is None \
+                    and not entry.get("peeked"):
+                _pi_peek_header(rp, entry)
+            if by_key is None:
+                by_key = {e.get("session_key"): p
+                          for p, e in entries.items()
+                          if isinstance(e, dict) and e.get("session_key")}
+            sets, capped = _pi_lineage_sets(entries, rp, by_key, entry=entry)
+            if sets:
+                parent_ids = sets
+            entry["dedup_capped"] = bool(capped)   # re-set AND re-cleared
+            # every pass: a chain that resolves must not stay flagged
         try:
-            _scan(rp, entry, kind, deadline, hard_deadline, now)
+            _scan(rp, entry, kind, deadline, hard_deadline, now,
+                  parent_ids=parent_ids)
         except Exception:
             continue
         entries[rp] = entry
+        if _mono() > deadline and _unread(rp, entry):
+            behind = True
+        if by_key is not None and entry.get("session_key"):
+            by_key[entry["session_key"]] = rp   # keep the index current
         touched = True
-    while len(entries) > MAX_CACHE_ENTRIES:
-        entries.pop(next(iter(entries)))
+    cache["scan_behind"] = behind
+    _evict_full(entries, now)
+    if len(entries) > MAX_CACHE_ENTRIES + MAX_TOMBSTONES:
+        tombs = sorted((e.get("mtime") or 0.0, rp)
+                       for rp, e in entries.items()
+                       if isinstance(e, dict) and e.get("tombstone"))
+        for _m, rp in tombs[:len(entries) - MAX_CACHE_ENTRIES
+                            - MAX_TOMBSTONES]:
+            entries.pop(rp, None)             # a warm-up then costs one scan
     return touched
+
+
+def stamp_live_sessions(cache, live, now):
+    """Attach live-pane identity to per-file entries (v0.3.1, used by
+    tendril_usage). `live` is a list of (realpath, kind, pane_id,
+    workspace_id) resolved by the caller from the CURRENT Herdr snapshot
+    with the same safety gates as telemetry. Records the pane id and the
+    workspace stamp going FORWARD: ws_ledger[workspace_id] = first time
+    this session was seen in that workspace — a ledger that never
+    back-fills history (a session's earlier workspaces stay unknown).
+    Returns True when anything changed (callers persist only on change).
+    Unknown files get a minimal valid entry so the stamp survives until a
+    scan replaces it (a truncation is a NEW session — stamps reset)."""
+    changed = False
+    entries = cache.setdefault("files", {})
+    for rp, kind, pane, wid in live:
+        if kind not in _HANDLERS:
+            continue
+        e = entries.get(rp)
+        if not _valid_entry(e, kind):
+            e = _fresh_entry(kind)
+            entries[rp] = e
+            changed = True
+        if e.get("pane_id") != pane:
+            e["pane_id"] = pane
+            changed = True
+        if wid:
+            if e.get("ws") != wid:
+                e["ws"] = wid
+                changed = True
+            ledger = e.get("ws_ledger")
+            if not isinstance(ledger, dict):
+                ledger = {}
+            if wid not in ledger:
+                if len(ledger) < 64:          # bounded per session
+                    ledger[wid] = int(now)
+                    e["ws_ledger"] = ledger
+                    changed = True
+    return changed
 
 
 # ---------- network adapters (opt-in; tolerant parse; never raises) ----------
@@ -1076,19 +1565,39 @@ def _http_get_json(url, token, extra_headers, timeout=NET_TIMEOUT_S):
     return "ok", data
 
 
+def _pct_reported(v):
+    """A provider-REPORTED percentage, taken as a percentage. v0.3.3 EAGLE:
+    every wired adapter reports 0..100 (Codex/Z.AI integers verified live,
+    Claude `utilization` 35.0/3.0) - the fraction heuristic in _pct turned a
+    real 0.8 % into a displayed 80 %, so reported percentages never use it."""
+    n = _num(v)
+    if n is None or not (n >= 0) or n > 100:
+        return None
+    return round(float(n), 1)
+
+
 def _limit_from_dict(d, now):
-    """One limit object → {used_pct, resets_at} (tolerant key names)."""
-    used = _pct(d.get("utilization")) if isinstance(d, dict) else None
+    """One limit object -> {used_pct, resets_at} (tolerant key names).
+    Reset sources, first present wins: resets_at, reset_at (Codex), then
+    nextResetTime (Z.AI, epoch ms) - all through the same validated
+    epoch/ISO/seconds-from-now reader."""
+    if not isinstance(d, dict):
+        return None
+    used = None
+    for key in ("utilization", "used_percent", "percentage"):
+        used = _pct_reported(d.get(key))
+        if used is not None:
+            break
     if used is None:
-        used = _pct(d.get("used_percent")) if isinstance(d, dict) else None
-    if used is None:
-        used = _pct(d.get("percentage")) if isinstance(d, dict) else None
-    if used is None and isinstance(d, dict):
         cur, rem = _num(d.get("currentValue")), _num(d.get("remaining"))
         if cur is not None and rem is not None and cur + rem > 0:
             used = round(cur / (cur + rem) * 100.0, 1)
-    resets = _resets_at(d.get("resets_at"), now) if isinstance(d, dict) \
-        else None
+    resets = None
+    for key in ("resets_at", "reset_at", "nextResetTime"):
+        if d.get(key) is not None:
+            resets = _resets_at(d.get(key), now)
+            if resets is not None:
+                break
     if used is None and resets is None:
         return None
     out = {}
@@ -1099,8 +1608,7 @@ def _limit_from_dict(d, now):
     return out
 
 
-_SESSION_TYPES = ("TIME_LIMIT", "SESSION_LIMIT", "REQUEST_LIMIT", "RPM_LIMIT",
-                  "RPD_LIMIT")
+_SESSION_TYPES = ("SESSION_LIMIT", "REQUEST_LIMIT", "RPM_LIMIT", "RPD_LIMIT")
 _WEEKLY_TYPES = ("WEEK_LIMIT", "WEEKLY_LIMIT", "TPM_LIMIT")
 _DAILY_TYPES = ("DAILY_LIMIT", "DAY_LIMIT")
 
@@ -1140,9 +1648,47 @@ def _parse_codex_wham(data, now):
         if "resets_at" not in w and rin is not None \
                 and 0 <= rin <= 60 * 86400:
             w["resets_at"] = int(now + rin)
+        span = _num(node.get("limit_window_seconds"))
+        if span is not None and 60 <= span <= 60 * 86400:
+            w["window_min"] = int(span // 60)
+            # v0.3.3 EAGLE: an UNSTARTED window (nothing used, the reset a
+            # full window away) has no countdown - its "reset" re-arms on
+            # every probe. Say so instead of showing a fake 5h00 / 7d.
+            if w.get("used_pct") == 0 and rin is not None \
+                    and abs(rin - span) <= 60:
+                w.pop("resets_at", None)
+                w["started"] = False
         w["kind"] = kind
         windows.append(w)
     return windows
+
+
+# Z.AI quota units, VERIFIED against the live payload only (3 = hours,
+# 5 = months). Anything else reads as an unknown period - never guessed.
+_ZAI_UNIT_MIN = {3: 60, 5: 43200}
+
+
+def _zai_period_min(unit, number):
+    u, n = _num(unit), _num(number)
+    if u is None or n is None or n <= 0 or int(u) not in _ZAI_UNIT_MIN:
+        return None
+    return int(_ZAI_UNIT_MIN[int(u)] * n)
+
+
+def _kind_for_period(minutes):
+    """A period in minutes -> the wire window kind it IS (None = no honest
+    kind). <= 1 day of rolling window is the short/session window."""
+    if minutes is None:
+        return None
+    if minutes <= 1440 and minutes != 1440:
+        return "session"
+    if minutes == 1440:
+        return "daily"
+    if minutes == 10080:
+        return "weekly"
+    if 40320 <= minutes <= 44640:
+        return "monthly"
+    return None
 
 
 def _parse_zai_quota(data, now):
@@ -1168,14 +1714,25 @@ def _parse_zai_quota(data, now):
                 return "weekly"
             if t in _DAILY_TYPES:
                 return "daily"
-            if "TOKEN" in t:
-                return "weekly"
             return None
 
         for item in limits:
             if not isinstance(item, dict):
                 continue
-            kind = bucket_type(item.get("type"))
+            # v0.3.3 EAGLE: the PERIOD is the limit's own unit/number, never
+            # a guess from its type name. Live payload (2026-11-12):
+            # TOKENS_LIMIT unit 3 x 5 = the 5-hour prompt window (it was
+            # shown as "weekly"); TIME_LIMIT unit 5 x 1 = the MONTHLY
+            # tool-call allowance (it was shown as "session").
+            period = _zai_period_min(item.get("unit"), item.get("number"))
+            ztype = str(item.get("type") or "").upper()
+            if ztype in ("TOKENS_LIMIT", "TOKEN_LIMIT", "TIME_LIMIT") \
+                    or period is not None:
+                kind = _kind_for_period(period)
+                if kind is None:
+                    continue                   # unverified unit: honest absence
+            else:
+                kind = bucket_type(ztype)
             if kind is None:
                 continue
             w = _limit_from_dict(item, now)
@@ -1189,6 +1746,14 @@ def _parse_zai_quota(data, now):
             if not w:
                 continue
             w["kind"] = kind
+            if period is not None:
+                w["window_min"] = period
+            if ztype == "TIME_LIMIT":
+                w["measure"] = "tool_calls"    # calls, not tokens
+                cap = _num(item.get("usage"))
+                cur = _num(item.get("currentValue"))
+                if cap is not None and cur is not None and cap > 0:
+                    w["used"], w["limit"] = int(cur), int(cap)
             by_kind.setdefault(kind, w)
         windows = list(by_kind.values())
     if windows:
@@ -1411,7 +1976,15 @@ def _window_trusted(w, now):
                                                 (int, float)):
         return False
     bound = NET_STALE_S if w.get("net") else LOCAL_STALE_S
-    return now - w["observed_at"] <= bound
+    if now - w["observed_at"] > bound:
+        return False
+    # v0.3.3 EAGLE: a window whose reset has PASSED no longer describes the
+    # account (the old used_pct belongs to the previous window) - it reads
+    # as unknown until the next probe, never as a countdown past zero.
+    r = _num(w.get("resets_at"))
+    if r is not None and r <= now:
+        return False
+    return True
 
 
 # harness identity + provenance tag for each transcript kind (§12): the
@@ -1484,7 +2057,10 @@ def _merge_presence(group, rec):
 def _state_for(windows, r429, now):
     """Contract thresholds on the worst trusted window; an active 429 with a
     future resets_at exhausts outright. Returns (state, source_driver)."""
-    trusted = [w for w in windows if _window_trusted(w, now)]
+    # a tool-call allowance (Z.AI's monthly web-search/reader quota) never
+    # limits the agent's prompts - it must not drive the provider state
+    trusted = [w for w in windows if _window_trusted(w, now)
+               and w.get("measure") != "tool_calls"]
     worst = None
     for w in trusted:
         if w.get("used_pct") is not None \
@@ -1680,11 +2256,13 @@ def _assemble(cache, now, enabled=None):
         out_windows = []
         for w in sorted(g["windows"],
                         key=lambda w: ({"session": 0, "weekly": 1,
-                                        "daily": 2}.get(w.get("kind"), 3),)):
+                                        "daily": 2, "monthly": 3}.get(w.get("kind"), 4),)):
             if not _window_trusted(w, now):
                 continue
+            # "monthly" is additive (v0.3.3): pre-0.3.3 phones drop an
+            # unknown kind alone (TopologyParser.window), never the record
             wr = {"kind": w.get("kind") if w.get("kind") in
-                  ("session", "weekly", "daily") else None}
+                  ("session", "weekly", "daily", "monthly") else None}
             if wr["kind"] is None:
                 continue
             if w.get("used_pct") is not None:
@@ -1693,6 +2271,12 @@ def _assemble(cache, now, enabled=None):
                 wr["resets_at"] = int(w["resets_at"])
             if _num(w.get("window_min")):
                 wr["window_min"] = int(w["window_min"])
+            if w.get("started") is False:
+                wr["started"] = False          # unstarted: no countdown exists
+            if w.get("measure") == "tool_calls":
+                wr["measure"] = "tool_calls"
+                if _num(w.get("used")) is not None and _num(w.get("limit")):
+                    wr["used"], wr["limit"] = int(w["used"]), int(w["limit"])
             out_windows.append(wr)
         if state == "exhausted" and driver == "r429" and r429:
             wr = {"kind": r429.get("kind") or "session"}
@@ -1710,8 +2294,11 @@ def _assemble(cache, now, enabled=None):
                            [w.get("observed_at") or 0
                             for w in g["windows"]
                             if _window_trusted(w, now)])
-        observed = max(observed or 0, g.get("last_seen_at") or 0,
-                       (net_state or {}).get("observed_at") or 0)
+        observed = max(observed or 0, (net_state or {}).get("observed_at") or 0)
+        if not (out_windows and observed):
+            # a provider merely being configured or in use now (last_seen_at)
+            # must never re-date a quota reading taken earlier
+            observed = max(observed, g.get("last_seen_at") or 0)
         if observed:
             rec["observed_at"] = int(observed)
         local_source = {"claude": "claude_local",
@@ -1935,6 +2522,11 @@ def collect(refresh=False, budget_s=None, now=None, home=None,
     if cache.get("acc_ver") != ACC_VERSION:
         cache = {"acc_ver": ACC_VERSION}   # definition changed: start clean
         cache["scanned_at"] = 0
+    if "slots_since" not in cache:
+        # files already scanned past by an older version have no slots for
+        # that history: sub-daily data is complete only from here on (the
+        # daily buckets keep theirs — nothing is rescanned or lost)
+        cache["slots_since"] = int(now) if cache.get("files") else 0
     _record_discovery(cache, _configured_discovery(home, now), now)
     _record_discovery(cache, discovered or [], now)
     scanned_at = _num(cache.get("scanned_at")) or 0
@@ -1987,6 +2579,38 @@ def snapshot_section(budget_s=BUDGET_S, now=None, home=None,
         return None, "capacity"
 
 
+def refresh_section(now=None, home=None, cache_path=None, lock_path=None):
+    """The explicit refresh (`capacity --refresh`): one bounded collect()
+    under the SAME lock background_refresh() takes, so a user's refresh and
+    a tick/kick can never fetch the same provider twice. A busy lock serves
+    the cached section with its own timestamps instead of waiting. An
+    unusable lock file never blocks a user's explicit refresh."""
+    path = cache_path or (CACHE_FILE if home is None else
+                          os.path.join(home, ".cache", "tendril",
+                                       "capacity.json"))
+    home = home or HOME
+    lpath = lock_path or os.path.join(os.path.dirname(path),
+                                      "capacity-refresh.lock")
+    fd = None
+    try:
+        os.makedirs(os.path.dirname(lpath), mode=0o700, exist_ok=True)
+        fd = os.open(lpath, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        fd = None
+    try:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                return snapshot_section(now=now, home=home,
+                                        cache_path=path)[0]
+        return collect(refresh=True, budget_s=REFRESH_BUDGET_S, now=now,
+                       home=home, cache_path=path)
+    finally:
+        if fd is not None:
+            os.close(fd)                 # closing releases the flock
+
+
 def health_section(now=None, home=None, cache_path=None):
     """Read-only capacity summary for the health module (contract 0.2
     §7.4): {"state": "available|adapters_disabled|error|absent",
@@ -2020,6 +2644,32 @@ def health_section(now=None, home=None, cache_path=None):
         return {"state": "error", "enabled": []}
 
 
+@contextlib.contextmanager
+def _network_turn(path):
+    """Yields True when this process may touch the providers now: the one
+    refresh lock is free (then held for the block) or cannot exist at all.
+    False = another refresh is out; read the cache instead."""
+    fd = None
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(os.path.dirname(path),
+                                  "capacity-refresh.lock"),
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        fd = None
+    try:
+        free = True
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                free = False
+        yield free
+    finally:
+        if fd is not None:
+            os.close(fd)                      # closing releases the flock
+
+
 def provider_state(provider_id, budget_s=NET_BUDGET_MIN_S, now=None,
                    home=None, cache_path=None):
     """Fresh-enough record for the scheduler (hook for tendril_schedule):
@@ -2033,8 +2683,10 @@ def provider_state(provider_id, budget_s=NET_BUDGET_MIN_S, now=None,
         pid = _sanitize_id(provider_id)
         if not pid:
             return None
-        section = collect(budget_s=budget_s, now=now, home=home,
-                          cache_path=cache_path)
+        with _network_turn(cache_path or CACHE_FILE) as mine:
+            section = collect(
+                budget_s=budget_s if mine else min(budget_s, 1.0),
+                now=now, home=home, cache_path=cache_path)
         for rec in section.get("providers", []):
             if rec.get("id") != pid:
                 continue
@@ -2061,6 +2713,67 @@ def provider_state(provider_id, budget_s=NET_BUDGET_MIN_S, now=None,
         return None
     except Exception:
         return None
+
+
+KICK_MIN_INTERVAL_S = 120     # at most one detached refresh spawn per 2 min
+KICK_STALE_AFTER_S = 600      # network observations older than this get a kick
+
+
+def _network_stale(home, now):
+    """True when an enabled network adapter has no observation younger than
+    KICK_STALE_AFTER_S (or none at all) - read from the cache, no network."""
+    try:
+        with open(os.path.join(home, ".cache", "tendril", "capacity.json"),
+                  encoding="utf-8") as f:
+            cache = json.load(f) or {}
+    except (OSError, ValueError):
+        return True
+    net = (cache.get("net") or {}) if isinstance(cache, dict) else {}
+    for aid in enabled_ids(home):
+        st = net.get(aid) if isinstance(net, dict) else None
+        seen = _num((st or {}).get("observed_at"))
+        if seen is None or now - seen > KICK_STALE_AFTER_S:
+            return True
+    return False
+
+
+def kick_refresh(now=None, home=None, spawn=None):
+    """v0.3.3 EAGLE D3: the snapshot path (the phone's poll) may not touch
+    the network inside its 1 s budget, and the only designed refresher
+    rides tendril-schedule.timer, which the operator keeps OFF - so live
+    windows went stale and stayed stale. When the cached network
+    observations are stale, start ONE detached background_refresh() and
+    return at once. Throttled by a 0600 stamp (KICK_MIN_INTERVAL_S); the
+    refresh itself keeps every existing rule (flock single-flight, 300 s
+    per-adapter interval, backoff, 401 retried only after the credential
+    file changes). Never raises, never blocks; True = a refresh was spawned."""
+    if home is None:
+        home = HOME
+    now = time.time() if now is None else now
+    try:
+        if not enabled_ids(home) or not _network_stale(home, now):
+            return False
+        stamp = os.path.join(home, ".cache", "tendril", "capacity-kick.stamp")
+        os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
+        try:
+            if now - os.stat(stamp).st_mtime < KICK_MIN_INTERVAL_S:
+                return False
+        except FileNotFoundError:
+            pass
+        fd = os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        os.utime(stamp, (now, now))
+        if spawn is not None:
+            spawn()
+            return True
+        import subprocess
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--background-refresh"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        return True
+    except Exception:
+        return False
 
 
 def background_refresh(now=None, home=None, lock_path=None):
@@ -2164,3 +2877,11 @@ def status_text(section, now=None, enabled=None):
         ", ".join(enabled_ids() if enabled is None else enabled)
         or "none enabled (tendril capacity enable <id>)"))
     return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    # the ONE CLI form: the detached refresh kick_refresh() spawns
+    if sys.argv[1:] == ["--background-refresh"]:
+        background_refresh()
+        sys.exit(0)
+    sys.exit(2)

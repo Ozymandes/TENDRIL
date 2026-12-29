@@ -46,6 +46,10 @@ fi
 
 # the scheduler timer units (contract §3): stop the 30 s tick before the
 # binaries it calls go away
+# without systemd: a keeper that runs ends before its files go
+if [ -x "$BIN_DIR/remote-agents" ] && "$BIN_DIR/remote-agents" keep --stop >/dev/null 2>&1; then
+    say "ended: tendril keep. Take its line out of this machine's start script"
+fi
 SCHED_UNIT="$HOME/.config/systemd/user/tendril-schedule.service"
 SCHED_TIMER="$HOME/.config/systemd/user/tendril-schedule.timer"
 if [ -f "$SCHED_TIMER" ] || [ -f "$SCHED_UNIT" ]; then

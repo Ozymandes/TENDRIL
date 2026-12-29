@@ -3,9 +3,14 @@
 
 LINK-CONTRACT-0.2 §6 (binding): tell "host unreachable" from "Herdr
 offline", notify exactly once per incident, and offer one safe, VERIFIED
-revive. Stdlib only, Python 3.9+. The guardian NEVER restarts Herdr; only
-the explicit `remote-agents herdr restart|stop|start` verbs touch the
-server lifecycle.
+revive. Stdlib only, Python 3.9+. THE INVARIANT (v0.3.1 P0, incident
+2026-11-08): TENDRIL NEVER TERMINATES A RUNNING HERDR SERVER — not on a
+stale or matching started_by marker, not on a version or protocol
+mismatch, not from any recovery/heal/guardian/upgrade/scheduler or phone
+request. The guardian NEVER restarts Herdr; `start` only revives when NO
+server answers; `restart` refuses non-destructively while one answers;
+`stop` is a human-only, gated act (stop_gate: interactive TTY + explicit
+confirmation flag + not over SSH + not inside a Herdr pane).
 
 Research evidence (read-only on the live host, 2026-10-10)
 ----------------------------------------------------------
@@ -77,6 +82,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -118,6 +124,49 @@ E_NOUP = "Herdr did not come up"
 E_START = "could not start Herdr"
 E_NOHERDR = "no herdr client found"
 E_STOP = "Herdr stop command failed"
+
+# ---------------------------------------------------------------- invariant
+# v0.3.1 P0 (incident 2026-11-08): TENDRIL NEVER terminates a running Herdr
+# server — not on a stale or matching started_by marker, not on a version
+# or protocol mismatch, not on any recovery/heal/guardian/upgrade/scheduler
+# or phone request. The stop argv exists at exactly one gated place
+# (make_stopper below, source-scanned by tests/test_herdr_safety.py) and an
+# intentional stop is a HUMAN act only (stop_gate).
+STOP_CONFIRM_FLAG = "--i-understand-this-kills-all-sessions"
+E_MISMATCH_FIX = ("stop it yourself on the host if you really mean it: "
+                  "remote-agents herdr stop " + STOP_CONFIRM_FLAG
+                  + " (kills all sessions)")
+E_STUCK = "Herdr is running but not answering; check it on the host"
+E_UNKNOWN = ("cannot tell whether Herdr is running; "
+             "not starting a second server")
+E_STOP_GATED = ("refusing to stop Herdr: %s. An intentional stop kills "
+                "every session on this host — run it yourself in an "
+                "interactive shell on the host (not over SSH, not inside "
+                "a Herdr pane): remote-agents herdr stop "
+                + STOP_CONFIRM_FLAG)
+
+
+def stop_gate(argv=None, stdin=None, env=None):
+    """(ok, reason) — an explicit Herdr stop is allowed ONLY for an
+    interactive, local, human-confirmed invocation. ALL of: a TTY on
+    stdin, the literal STOP_CONFIRM_FLAG in argv, no SSH_CONNECTION /
+    SSH_CLIENT (not over SSH — the phone can never stop the server), and
+    no HERDR_PANE_ID (not from inside a Herdr pane or agent)."""
+    env = os.environ if env is None else env
+    argv = sys.argv if argv is None else argv
+    stdin = sys.stdin if stdin is None else stdin
+    if env.get("SSH_CONNECTION") or env.get("SSH_CLIENT"):
+        return False, "invoked over SSH"
+    if env.get("HERDR_PANE_ID"):
+        return False, "invoked inside a Herdr pane or agent"
+    try:
+        if stdin is None or not stdin.isatty():
+            return False, "no interactive terminal on stdin"
+    except (AttributeError, ValueError, OSError):
+        return False, "no interactive terminal on stdin"
+    if STOP_CONFIRM_FLAG not in argv:
+        return False, "confirmation flag missing (%s)" % STOP_CONFIRM_FLAG
+    return True, ""
 
 
 # ---------------------------------------------------------------- paths
@@ -454,6 +503,28 @@ def unit_facts(run=None, home=None):
     return states, timers
 
 
+def kept_facts(home=None, now=None):
+    """The same pair on a machine systemd does not run, where unit files
+    promise nothing: `tendril keep` (or a cron line of it) is what drives
+    them. None where systemd runs, or without the scheduler module."""
+    try:
+        import tendril_schedule as ts
+    except ImportError:
+        return None
+    if os.path.isdir(ts.SYSTEMD_BOOTED):
+        return None
+    at = ts.last_tick(home)
+    kept = ts.held(os.path.join(ts.store_paths(home)[0], "keep.lock"))
+    if at is None and not kept:
+        return None                             # nothing ever ran: the files' own words
+    on = "active" if ts.driven(home, now) else "inactive"
+    block = {"state": on, "timer": "waiting" if on == "active" else "inactive"}
+    if at is not None:
+        block.update(last_tick="ok", last_tick_at=at)
+    return ({"notify": "active" if kept else "inactive", "scheduler": on, "guardian": on},
+            {"scheduler": block, "guardian": dict(block)})
+
+
 def unit_states(run=None, home=None):
     """{notify|scheduler|guardian: active|inactive|failed|absent} — the
     §6.1 words; unit_facts' states (same single bounded show call)."""
@@ -563,7 +634,7 @@ def health_doc(host=None, herdr=None, run=None, home=None, now=None,
         units_doc = units
         timers_doc = timers or {}
     else:
-        units_doc, timers_doc = unit_facts(run, home)
+        units_doc, timers_doc = kept_facts(home, now) or unit_facts(run, home)
     sched = timers_doc.get("scheduler") or {"state": units_doc.get(
         "scheduler", "absent")}
     guard_ = timers_doc.get("guardian") or {"state": units_doc.get(
@@ -667,8 +738,9 @@ def run_tick(host=None, herdr=None, run=None, home=None, now=None,
 
 # ------------------------------------------------- guarded lifecycle
 def _note_owner(p, epoch):
-    """Record that the RUNNING server was started by TENDRIL (§7.4: a
-    mismatched instance may be stopped first only when we own it)."""
+    """Record that the RUNNING server was started by TENDRIL. Pure
+    bookkeeping since the v0.3.1 P0 invariant: it authorizes NOTHING —
+    a stale or matching marker must never become a kill authorization."""
     with _locked(p["lock"]):
         doc, _err = load_state(p["state"])
         doc["started_by"] = "tendril"
@@ -685,15 +757,13 @@ def _clear_owner(p):
             save_state(p["state"], doc)
 
 
-def _tendril_owned(p):
-    doc, _err = load_state(p["state"])
-    return doc.get("started_by") == "tendril"
-
-
 def make_starter(herdr, run=None, which=None, popen=None):
     """starter() → (ok, phrase). systemd transient user unit first (ties
-    the server to the user session), detached child as fallback. Argv
-    lists only — never a shell string."""
+    the server to the user session); the detached child runs ONLY when
+    no systemd-run exists at all. If systemd-run exists but fails (or
+    the user bus is unreachable), STOP: popen-starting on top of a
+    maybe-started unit could launch two servers — (False, E_START)
+    instead. Argv lists only — never a shell string."""
     run = run or _run_default
     which = which or shutil.which
     popen = popen or subprocess.Popen
@@ -701,12 +771,16 @@ def make_starter(herdr, run=None, which=None, popen=None):
     def start():
         if not herdr:
             return False, E_NOHERDR
-        if which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR"):
-            unit = "tendril-herdr-" + uuid.uuid4().hex[:8]
-            rc, _o, _e = run(["systemd-run", "--user", "--unit", unit,
-                              "--collect", herdr, "server"], 8)
-            if rc == 0:
-                return True, None
+        if which("systemd-run"):
+            if os.environ.get("XDG_RUNTIME_DIR"):
+                unit = "tendril-herdr-" + uuid.uuid4().hex[:8]
+                rc, _o, _e = run(["systemd-run", "--user", "--unit", unit,
+                                  "--collect", herdr, "server"], 8)
+                if rc == 0:
+                    return True, None
+            return False, E_START     # systemd-run exists but did not
+                                      # start it: never popen on top —
+                                      # that could double-start
         try:                                # setsid-equivalent detach
             popen([herdr, "server"], stdin=subprocess.DEVNULL,
                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -717,11 +791,16 @@ def make_starter(herdr, run=None, which=None, popen=None):
     return start
 
 
-def make_stopper(herdr, run=None):
+def make_stopper(herdr, run=None, confirmed=False):
+    """The ONE `server stop` argv site in the tree (enforced by the
+    tests/test_herdr_safety.py source scan). confirmed=False (the
+    default) REFUSES without spawning anything: TENDRIL never stops a
+    running server automatically. Only herdr_verb('stop') — after the
+    human stop gate passed — arms it with confirmed=True."""
     run = run or _run_default
 
     def stop():
-        if not herdr:
+        if not herdr or not confirmed:
             return False
         rc, _o, _e = run([herdr, "server", "stop"], 8)
         return rc == 0
@@ -730,31 +809,50 @@ def make_stopper(herdr, run=None):
 
 def herdr_verb(verb, host=None, herdr=None, run=None, home=None,
                probe=None, api=None, starter=None, stopper=None,
-               epoch=None, mono=None, sleep=time.sleep, client_version=None):
-    """`restart|stop|start` (contract §6.1/§7.4) — returns the reply dict.
+               epoch=None, mono=None, sleep=time.sleep, client_version=None,
+               gate=None):
+    """`restart|stop|start` (contract §6.1/§7.4, v0.3.1 P0 invariant) —
+    returns the reply dict.
 
-    restart: guard-set ⇒ refused; running + matching protocol + answering
-    ⇒ refused ("already running"); running but MISMATCHED (server says
-    this client is protocol-incompatible, or server version ≠ recorded
-    client version) ⇒ stop it first ONLY when TENDRIL started it (the
-    state file's started_by), otherwise refuse "Another Herdr version is
-    running" — never two servers. Rate limited to one attempt per 30 s
-    (flock + timestamp); starts the resolved/recorded binary via the
-    supported lifecycle and VERIFIES (status running, server version ==
-    client version when both known, AND `herdr api snapshot` answering,
-    ≤ 10 s total). Never touches the guard.
-    stop: writes the stop guard FIRST, then stops the server (ownership
+    INVARIANT: TENDRIL never terminates a running Herdr server and never
+    starts a second one on top of it. Not on a stale or matching
+    started_by marker, not on a version or protocol mismatch, not from
+    any recovery/heal/guardian/upgrade/scheduler or phone request — and
+    starter() may run ONLY when the probe says `down`, checked TWICE:
+    up front and again after the lock/rate-limit, immediately before
+    the start (a server that came up meanwhile is never doubled).
+
+    restart: guard-set ⇒ refused; running (compatible or not) ⇒ refused
+    non-destructively — "already running" when it answers, E_STUCK when
+    it runs but the API probe is dead, E_MISMATCH + fix hint when this
+    client cannot drive it; a mismatched server is NEVER stopped, and
+    nothing is ever started on top of a running or not-provably-down
+    server. Not running ("down", twice) ⇒ rate-limited (one attempt per
+    30 s, flock + timestamp) start of the resolved/recorded binary,
+    VERIFIED (status running, server version == client version when both
+    known, AND `herdr api snapshot` answering, ≤ 10 s total). Never
+    touches the guard.
+    start: clears the guard, then — compatible+answering ⇒ ok/running;
+    mismatched ⇒ the mismatch refusal; running-but-dead ⇒ E_STUCK (the
+    ok:True path is only compatible AND answering); probe "unknown" ⇒
+    E_UNKNOWN; definitively "down" twice ⇒ start + verify (offline
+    revival stays safe). A verified TENDRIL start records
+    started_by=tendril in the state file (bookkeeping only).
+    stop: HUMAN-ONLY. stop_gate() must pass first (interactive TTY +
+    STOP_CONFIRM_FLAG in argv + not over SSH + not inside a Herdr
+    pane); otherwise refusal (E_STOP_GATED), non-zero CLI exit, and
+    neither the stop guard nor any stopper runs. When gated in: the
+    guard is written FIRST, then the server is stopped (ownership
     cleared — the next server is not ours until TENDRIL starts it).
-    start: clears the guard, then starts + verifies (no rate limit — it is
-    the host user's explicit recovery). A verified TENDRIL start records
-    started_by=tendril in the state file.
     `probe` injects (state, version[, protocol_ok]) observations; `run`
-    measures the client's own --version only when client_version is None."""
+    measures the client's own --version only when client_version is
+    None; `gate` injects the stop gate (tests)."""
     run = run or _run_default
     epoch = epoch or time.time
     mono = mono or time.monotonic
     p = paths(home)
     starter = starter or make_starter(herdr, run)
+    stopper_injected = stopper is not None
     stopper = stopper or make_stopper(herdr, run)
 
     def probe3(timeout=None):
@@ -779,24 +877,31 @@ def herdr_verb(verb, host=None, herdr=None, run=None, home=None,
                     or (client and sver and client != sver)))
         return state, bad, client
 
-    def stop_mismatched():
-        """§7.4: stop a TENDRIL-owned mismatched server and verify it is
-        really gone (never two servers). None on success; otherwise the
-        refusal reply (foreign server, stop failed, or would not die)."""
-        if not _tendril_owned(p):
-            return {"ok": False, "error": E_MISMATCH}
-        if not stopper():
-            return {"ok": False, "error": E_STOP}
-        _clear_owner(p)
-        deadline = mono() + 5.0
-        while True:
-            st, _v, _c = probe3()
-            if st != "running":
-                break
-            if mono() >= deadline:
-                return {"ok": False, "error": E_MISMATCH}
-            sleep(min(0.5, max(0.0, deadline - mono())))
-        return None
+    def mismatch_refusal():
+        """A running server this client cannot drive: report state, give
+        the human instruction, and — the invariant — never stop it."""
+        return {"ok": False, "error": E_MISMATCH,
+                "herdr": {"state": "running"},
+                "fix": E_MISMATCH_FIX}
+
+    def stuck_refusal():
+        """Running but the API probe is dead (e.g. a busy server whose
+        probe timed out under load): that is NOT a down server — never
+        start a second one on top of it; the human checks the host."""
+        return {"ok": False, "error": E_STUCK,
+                "herdr": {"state": "running"},
+                "fix": E_MISMATCH_FIX}
+
+    def no_start_refusal(state):
+        """starter() runs ONLY on a definitive "down" — first probe AND
+        pre-start re-check. "running" ⇒ already-running; anything we
+        could not tell (timeout, rc 124/127, garbage) ⇒ E_UNKNOWN: a
+        second server must never be risked on a guess."""
+        if state == "running":
+            return {"ok": False, "error": E_RUNNING,
+                    "herdr": {"state": "running"}}
+        return {"ok": False, "error": E_UNKNOWN,
+                "herdr": {"state": "unknown"}}
 
     def probe_api(deadline, client):
         """status running (compatible, right version when known) AND api
@@ -828,15 +933,17 @@ def herdr_verb(verb, host=None, herdr=None, run=None, home=None,
         state, mismatch, client = mismatch_now()
         if state == "running":
             if mismatch:
-                # §7.4: a TENDRIL-started stale/mismatched instance is
-                # stopped first; a foreign one is never touched.
-                refused = stop_mismatched()
-                if refused:
-                    return refused
-            else:
-                alive = api() if api is not None else api_alive(run, herdr)
-                if alive:
-                    return {"ok": False, "error": E_RUNNING}
+                # invariant: never stop it, never start on top of it —
+                # diagnostic + human instruction instead
+                return mismatch_refusal()
+            alive = api() if api is not None else api_alive(run, herdr)
+            if alive:
+                return {"ok": False, "error": E_RUNNING}
+            # running but not answering is NOT down: never a second
+            # server on top (the phone can reach this verb)
+            return stuck_refusal()
+        if state != "down":                 # "unknown": no guessing
+            return no_start_refusal(state)
         with _locked(p["lock"]):
             # a concurrent `herdr stop` can land between the up-front
             # check and this lock — re-check under the same flock the
@@ -857,6 +964,9 @@ def herdr_verb(verb, host=None, herdr=None, run=None, home=None,
             _atomic_write(p["stamp"], b"%d" % int(now))
         if os.path.isfile(p["guard"]):     # stop landed while we verified
             return {"ok": False, "error": E_GUARD}
+        state2 = probe3()[0]               # re-check: came up (or went
+        if state2 != "down":               # unclear) since the first
+            return no_start_refusal(state2)        # probe ⇒ never start
         ok, phrase = starter()
         if not ok:
             return {"ok": False, "error": phrase or E_NOUP}
@@ -871,13 +981,20 @@ def herdr_verb(verb, host=None, herdr=None, run=None, home=None,
         state, mismatch, client = mismatch_now()
         if state == "running":
             if mismatch:
-                refused = stop_mismatched()      # same ownership rule
-                if refused:
-                    return refused
-            else:
-                alive = api() if api is not None else api_alive(run, herdr)
-                if alive:
-                    return {"ok": True, "herdr": {"state": "running"}}
+                # a server answers — compatible or not it is never
+                # touched (invariant); report state + human instruction
+                return mismatch_refusal()
+            alive = api() if api is not None else api_alive(run, herdr)
+            if alive:
+                return {"ok": True, "herdr": {"state": "running"}}
+            # running but not answering: ok:True is only for compatible
+            # AND answering — never a second server on top of this one
+            return stuck_refusal()
+        if state != "down":                 # "unknown": no guessing
+            return no_start_refusal(state)
+        state2 = probe3()[0]               # re-check: came up (or went
+        if state2 != "down":               # unclear) since the first
+            return no_start_refusal(state2)        # probe ⇒ never start
         ok, phrase = starter()
         if not ok:
             return {"ok": False, "error": phrase or E_NOUP}
@@ -887,13 +1004,20 @@ def herdr_verb(verb, host=None, herdr=None, run=None, home=None,
         return {"ok": False, "error": E_NOUP}
 
     if verb == "stop":
+        # HUMAN-ONLY: the gate comes FIRST — a refused stop writes no
+        # guard and runs no stopper. (gate injectable for tests.)
+        gok, greason = (gate or stop_gate)()
+        if not gok:
+            return {"ok": False, "error": E_STOP_GATED % greason}
         # the guard is written BEFORE the stop: a crash in between must
         # still record the user's intent (§6.1 "writes the stop guard,
         # then stops Herdr"). Under the restart flock, so a concurrent
         # restart's guarded re-check sees it before starting anything.
         with _locked(p["lock"]):
             _atomic_write(p["guard"], b"intentional stop\n")
-        if stopper():
+        armed = (stopper if stopper_injected
+                 else make_stopper(herdr, run, confirmed=True))
+        if armed():
             _clear_owner(p)
             return {"ok": True, "herdr": {"state": "stopped"}}
         return {"ok": False, "error": E_STOP}

@@ -678,8 +678,9 @@ class ZeroLlmDefault(unittest.TestCase):
     def test_only_known_env_vars_read(self):
         src = inspect.getsource(hn)
         names = set(re.findall(r"os\.environ\.get\(\"([A-Z_]+)\"\)", src))
+        # TENDRIL_KEEPER: the pid of the `tendril keep` that started it
         self.assertEqual(names, {"REMOTE_AGENTS_CONFIG", "HERDR_BIN",
-                                 "NOTIFY_ENV", "NOTIFY_SOCKET"})
+                                 "NOTIFY_ENV", "NOTIFY_SOCKET", "TENDRIL_KEEPER"})
 
 
 class OnceSubprocess(unittest.TestCase):

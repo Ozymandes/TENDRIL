@@ -114,9 +114,16 @@ class BlinkHelp(unittest.TestCase):
     only when TENDRIL_TERMINAL=blink; generic and Termux keep Dad's bridge
     notes (default-on, opt-out)."""
 
-    def help_text(self, env):
+    # The help shows what this host's Herdr really binds, so the host is a
+    # fixture: without one the test read whichever config the machine had.
+    CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "fixtures", "herdr_switch_tab_claims_digits.toml")
+
+    def help_text(self, env, config=CONFIG):
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+            stack.enter_context(mock.patch.object(
+                ra, "_herdr_config_path", return_value=config))
             stack.enter_context(mock.patch.object(ra, "wait_for_key"))
             buf = io.StringIO()
             stack.enter_context(contextlib.redirect_stdout(buf))
@@ -136,9 +143,16 @@ class BlinkHelp(unittest.TestCase):
             out = self.help_text(env)
             self.assertIn("Ctrl+Home bridge: default on.", out, env)
             self.assertIn("TENDRIL_DETACH_BRIDGE=0", out, env)
-            self.assertIn("Alt+Up: reserved for Pi.", out, env)
+            # The stale "Alt+Up reserved for Pi" note is gone: the fixture's
+            # Herdr config binds alt+up = previous workspace.
+            self.assertIn("Alt+\u2191", out, env)
             self.assertNotIn("TENDRIL_TERMINAL=blink selects", out, env)
             self.assertIn("Detach keeps workspaces and agents.", out)
+
+    def test_a_host_without_a_herdr_config_is_told_no_phantom_chord(self):
+        out = self.help_text({}, config=os.path.join(self.CONFIG, "absent"))
+        self.assertNotIn("Alt+\u2191", out)
+        self.assertIn("Detach keeps workspaces and agents.", out)
 
 
 class BlinkGeometry(unittest.TestCase):

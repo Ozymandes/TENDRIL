@@ -1,0 +1,1 @@
+{"code":200,"msg":"Operation successful","data":{"limits":[{"type":"TIME_LIMIT","unit":5,"number":1,"usage":4000,"currentValue":33,"remaining":3967,"percentage":1,"nextResetTime":@RESET2_MS@,"usageDetails":[{"modelCode":"search-prime","usage":10}]},{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":15,"nextResetTime":@RESET_MS@}],"level":"max"},"success":true}

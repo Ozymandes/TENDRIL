@@ -7,18 +7,38 @@ State machine (every row of contract §3 is implemented in tick()):
         └─► WAITING_FOR_CAPACITY (`when_available`, or `on_reset` unknown)
     clock ≥ at, provider not exhausted            QUEUED              → READY
     clock ≥ at, provider exhausted                QUEUED              → WAITING_FOR_CAPACITY
-    clock ≥ resets_at and fresh sample not
-    exhausted (or no 429 newer than resets_at)    WAITING_FOR_RESET   → READY
-    provider ∈ {ready, pressure, critical}        WAITING_FOR_CAPACITY → READY
+    limiting window renewed AND the provider
+    reports usable capacity since                 WAITING_FOR_RESET   → READY
+    a reset time turns up (`on_reset` only)       WAITING_FOR_CAPACITY → WAITING_FOR_RESET
+    provider ∈ {ready, pressure, critical}        WAITING_FOR_CAPACITY → READY (`on_reset`: only after it was used up)
     RUNNING + launch_token persisted (fsync)
     BEFORE launching                              READY               → RUNNING
     launch error                                  RUNNING             → FAILED
     RUNNING, never launched, no pane (crash)      RUNNING             → FAILED `interrupted` (never relaunched)
     pane reports done/idle after prompt           RUNNING             → DONE
     pane disappears                               RUNNING             → DONE `session ended`
-    cancel (QUEUED/WAITING_*/READY)                                   → CANCELLED
+    cancel (QUEUED/WAITING_*/READY/PAUSED)                            → CANCELLED
+    pause  (QUEUED/WAITING_*/READY)                                   → PAUSED
+    resume                                        PAUSED              → as added
+    update (any of the above)                     same id, rev + 1    → as added
     cancel RUNNING                                                    → refused
     DONE / FAILED / CANCELLED                     immutable
+
+Recurrence (v0.3.3): a task with a `repeat` rule is a SERIES. It keeps one
+id for life, never runs itself and is therefore editable at any time. When
+an occurrence is due the tick spawns an ordinary RUN task (own id derived
+from series + occurrence, `series`/`occurrence` set) and moves the series'
+due_at on, both in ONE atomic save — so a crash, a restart or a clock step
+can neither repeat nor half-record an occurrence. Its trigger is always
+{"kind":"at","at":<next occurrence>}: older phones and older hosts read a
+series as a plain one-off task for its next occurrence.
+  * daily / weekly fire at a wall-clock HH:MM in the rule's IANA zone. In a
+    DST gap (that time does not exist) they fire the gap's length later; in
+    a DST overlap (it exists twice) they fire once, the first time.
+  * interval counts elapsed minutes from its anchor; DST never moves it.
+  * an occurrence is SKIPPED, and said so in last_skip and in the bounded
+    `skips` ({at, reason[, through, count]}, oldest first), when the previous
+    run is still active or the host was down past REPEAT_GRACE_S.
 
 Storage: ~/.local/state/tendril/schedule.json (dir 0700, file 0600),
 {"schema_version":1,"tasks":[…]}. Every mutation holds flock on
@@ -52,6 +72,12 @@ import stat
 import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:                         # pragma: no cover (3.9+ has it)
+    ZoneInfo = None
 
 SCHEMA_VERSION = 1
 
@@ -63,7 +89,12 @@ RUNNING = "RUNNING"
 DONE = "DONE"
 FAILED = "FAILED"
 CANCELLED = "CANCELLED"
+PAUSED = "PAUSED"
 TERMINAL = (DONE, FAILED, CANCELLED)
+
+USABLE = ("ready", "pressure", "critical")   # tendril_capacity's states
+USED_UP_PCT = 98.0            # = tendril_capacity.EXHAUSTED_PCT
+RESET_JITTER_S = 60           # a reset time that moves less has not moved
 
 TRIGGER_KINDS = ("at", "on_reset", "when_available")
 
@@ -81,6 +112,19 @@ PROMPT_MAX = 8000
 FINGERPRINT_WINDOW = 60.0        # seconds (contract: duplicate add within 60 s)
 SECTION_TASKS_MAX = 30           # snapshot §1: ≤ 30 tasks
 SECTION_TERMINAL_MAX = 20        # …all non-terminal + newest 20 terminal
+
+# v0.3.3 native edit + recurrence
+FEATURES = ("update", "pause", "repeat")     # advertised in the section
+REPEAT_KINDS = ("daily", "weekly", "interval")
+INTERVAL_MIN = 15                            # minutes
+INTERVAL_MAX = 7 * 24 * 60
+REPEAT_GRACE_S = 3600                        # later than this = missed
+OVERLAP_MAX_S = 900                          # longest plausible tick
+SERIES_SKIPS_KEPT = 10                       # missed stretches kept per series
+SERIES_RUNS_KEPT = 30                        # finished runs kept per series
+EDITS_KEPT = 10                              # audit entries kept per task
+TIME_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$")
 
 # launchable = herdr agent start --kind values (verified live);
 # "installed" additionally requires the harness executable on PATH.
@@ -106,7 +150,22 @@ E_NO_TASK = "no such task"
 E_FINISHED = "already finished"
 E_RUNNING = "running — open the session to stop it"
 E_ID = "invalid task id"
+E_REPEAT = "invalid repeat rule"
+E_TZ = "unknown time zone"
+E_CONFLICT = "this task changed since you opened it"
+E_RUNNING_EDIT = "running — it can no longer be changed"
+E_RUN_EDIT = "this is one run of a repeating task — edit the series"
+E_PAST = "its time has passed — pick a new time"
+E_PAUSED = "already paused"
+E_NOT_PAUSED = "not paused"
+E_NO_CHANGE = "nothing to change"
 E_CORRUPT = "schedule store corrupt - quarantined; refusing to tick"
+
+# one stable word per refusal a phone must act on; the rest are "invalid"
+CODES = {E_NO_TASK: "not_found", E_FINISHED: "finished",
+         E_RUNNING_EDIT: "running", E_CONFLICT: "conflict",
+         E_RUN_EDIT: "run_of_series", E_PAST: "past", E_CORRUPT: "store",
+         E_PAUSED: "state", E_NOT_PAUSED: "state", E_NO_CHANGE: "no_change"}
 
 # §7.3 existing-session targets
 TARGET_NEW = "new"
@@ -136,6 +195,10 @@ class Store(dict):
 
 
 # ---------------------------------------------------------------- paths
+E_NO_HERDR = "herdr unavailable"      # run_tick only; never a task phrase
+TAKEN_AT = "_taken_at"               # snapshot stamp: when it was asked for
+
+
 def store_paths(home=None):
     """(state_dir, schedule.json, schedule.json.lock) under
     $XDG_STATE_HOME (default ~/.local/state)."""
@@ -154,6 +217,102 @@ def timer_installed(home=None):
     base = home or os.path.expanduser("~")
     return os.path.isfile(os.path.join(
         base, ".config", "systemd", "user", "tendril-schedule.timer"))
+
+
+DRIVER_STALE_S = 600
+KEEPER_GONE_S = 60
+
+
+def _ticked_by_keeper(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return os.read(fd, 8).strip() == b"keep"
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def note_tick(home=None, now=None):
+    """The scheduler was run, by whatever runs it here. Its file's time is
+    the only thing that proves a timer: a unit file proves an intention."""
+    d, _, _ = store_paths(home)
+    path = os.path.join(d, "schedule.tick")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            # by a running keeper: then its lock says more than the time does
+            if os.environ.get("TENDRIL_TICK_BY") == "keep":
+                os.write(fd, b"keep\n")
+        finally:
+            os.close(fd)
+        now = time.time() if now is None else now
+        os.utime(path, (now, now))
+    except OSError:
+        pass                                    # a tick never fails on this
+
+
+def driven(home=None, now=None):
+    """True when something really runs the tick: it ran within the last ten
+    minutes. Before a first tick is on record (a fresh install, an upgrade)
+    an installed timer counts where systemd runs the machine at all; on a
+    host without it the unit file would promise what nobody keeps.
+    Where `tendril keep` ran it last and no keeper lives any more, a minute
+    is enough: time for a start script to start it again, no more."""
+    d, _, _ = store_paths(home)
+    now = time.time() if now is None else now
+    path = os.path.join(d, "schedule.tick")
+    try:
+        age = now - os.lstat(path).st_mtime
+        if age > KEEPER_GONE_S and _ticked_by_keeper(path) \
+                and not held(os.path.join(d, "keep.lock")):
+            return False
+        return age <= DRIVER_STALE_S
+    except OSError:
+        return timer_installed(home) and os.path.isdir(SYSTEMD_BOOTED)
+
+
+# sd_booted(3); the environment only names another place for the tests
+SYSTEMD_BOOTED = os.environ.get("TENDRIL_SYSTEMD_BOOTED") or "/run/systemd/system"
+
+
+def last_tick(home=None):
+    """When the tick last ran (epoch seconds), or None: no run is on record."""
+    try:
+        return int(os.lstat(os.path.join(store_paths(home)[0], "schedule.tick")).st_mtime)
+    except OSError:
+        return None
+
+
+def held(path):
+    """True while a live process has the lock at [path]. Looking takes it for
+    an instant and gives it back; whoever wants it has the patience for that."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def driver(home=None, now=None):
+    """What runs the scheduler here, for a phone that has to say why it does
+    not: {"state": "running"|"stopped"|"never", "by": "systemd"|"keep"
+    [, "last": epoch]}. `by` names what this machine would use, never a
+    command; `stopped` has run before, `never` has not."""
+    at = last_tick(home)
+    out = {"state": "running" if driven(home, now) else "never" if at is None else "stopped",
+           "by": "systemd" if os.path.isdir(SYSTEMD_BOOTED) else "keep"}
+    if at is not None:
+        out["last"] = at
+    return out
 
 
 # ---------------------------------------------------------------- store I/O
@@ -306,6 +465,94 @@ def _valid_trigger(raw):
     return out, None
 
 
+def _zone(name):
+    """ZoneInfo|None for a validated IANA name (None: unknown here)."""
+    if ZoneInfo is None or not isinstance(name, str) or len(name) > 64 \
+            or not TZ_RE.match(name):
+        return None
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def _valid_repeat(raw, now):
+    """(rule|None, error|None). Strict: {every: daily, time, tz} ·
+    {every: weekly, days: [1..7 ISO], time, tz} · {every: interval,
+    minutes[, anchor]} — a bounded model, never a cron expression."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict) or raw.get("every") not in REPEAT_KINDS:
+        return None, E_REPEAT
+    every = raw["every"]
+    if every == "interval":
+        m = raw.get("minutes")
+        if isinstance(m, bool) or not isinstance(m, int) \
+                or not INTERVAL_MIN <= m <= INTERVAL_MAX:
+            return None, E_REPEAT
+        a = raw.get("anchor", int(now) + m * 60)
+        if isinstance(a, bool) or not isinstance(a, int) \
+                or not 10 ** 8 <= a <= 4 * 10 ** 9:
+            return None, E_REPEAT
+        out = {"every": every, "minutes": m, "anchor": a}
+    else:
+        t, tz = raw.get("time"), raw.get("tz")
+        if not isinstance(t, str) or not TIME_RE.match(t):
+            return None, E_REPEAT
+        if _zone(tz) is None:
+            return None, E_TZ
+        out = {"every": every, "time": t, "tz": tz}
+        if every == "weekly":
+            days = raw.get("days")
+            if not isinstance(days, list) or not 1 <= len(days) <= 7 \
+                    or any(isinstance(d, bool) or not isinstance(d, int)
+                           or not 1 <= d <= 7 for d in days):
+                return None, E_REPEAT
+            out["days"] = sorted(set(days))
+    if set(raw) - set(out):
+        return None, E_REPEAT
+    return out, None
+
+
+def host_zone(home=None):
+    """This host's IANA zone name, or None when it cannot be named."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name:
+        try:
+            real = os.path.realpath("/etc/localtime")
+            name = real.split("/zoneinfo/", 1)[1] \
+                if "/zoneinfo/" in real else ""
+        except OSError:
+            name = ""
+    return name if name and _zone(name) is not None else None
+
+
+def next_occurrence(rule, after):
+    """The first occurrence strictly after `after` (epoch), or None."""
+    if rule.get("every") == "interval":
+        step = rule["minutes"] * 60
+        a = rule["anchor"]
+        if after < a:
+            return a
+        return a + (int(after - a) // step + 1) * step
+    zone = _zone(rule.get("tz"))
+    if zone is None:
+        return None
+    hh, mm = (int(x) for x in rule["time"].split(":"))
+    days = rule.get("days") or [1, 2, 3, 4, 5, 6, 7]
+    day = datetime.fromtimestamp(after, zone).date() - timedelta(days=1)
+    for _ in range(10):
+        if day.isoweekday() in days:
+            # fold=0: the first of two; in a gap the pre-gap offset applies,
+            # which lands the gap's length later on the wall clock
+            at = int(datetime(day.year, day.month, day.day, hh, mm,
+                              tzinfo=zone, fold=0).timestamp())
+            if at > after:
+                return at
+        day += timedelta(days=1)
+    return None
+
+
 def _valid_target(raw, harness=None):
     """Strict §7.3 target schema: absent or {"kind":"new"} → a new pane;
     {"kind":"existing","pane","harness"[,"agent_started_at"]} → an
@@ -386,13 +633,8 @@ def new_id(fingerprint, now):
     return "t-%s-%s" % (day, digest)
 
 
-def decode_add(payload, now, capacity=None, which=None, home=None,
-               lookup=None):
-    """(task|None, error|None). Validates the b64url regex BEFORE decoding,
-    then strict JSON fields (contract §4, plus the §7.3 optional target).
-    `capacity` (provider_id → provider_state|None) resolves a known
-    resets_at for on_reset adds; `lookup` (pane → agent row|None)
-    validates an existing-session target against the live map at add."""
+def _decode_doc(payload):
+    """(dict|None, error|None) for a b64url JSON object payload."""
     if not isinstance(payload, str) or not PAYLOAD_RE.match(payload):
         return None, E_MALFORMED
     try:
@@ -402,12 +644,33 @@ def decode_add(payload, now, capacity=None, which=None, home=None,
         return None, E_B64
     try:
         doc = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, E_JSON
     if not isinstance(doc, dict):
         return None, E_OBJECT
-    if set(doc) - {"title", "prompt", "workspace", "harness", "trigger",
-                   "target"}:
+    return doc, None
+
+
+def decode_add(payload, now, capacity=None, which=None, home=None,
+               lookup=None):
+    """(task|None, error|None). Validates the b64url regex BEFORE decoding,
+    then strict JSON fields (contract §4, plus the §7.3 optional target).
+    `capacity` (provider_id → provider_state|None) resolves a known
+    resets_at for on_reset adds; `lookup` (pane → agent row|None)
+    validates an existing-session target against the live map at add."""
+    doc, err = _decode_doc(payload)
+    if err:
+        return None, err
+    return _build_task(doc, now, capacity, which, home, lookup)
+
+
+FIELDS = ("title", "prompt", "workspace", "harness", "trigger", "target",
+          "repeat")
+
+
+def _build_task(doc, now, capacity=None, which=None, home=None, lookup=None):
+    """The ONE validation both add and update go through."""
+    if set(doc) - set(FIELDS):
         return None, E_FIELDS
     title = doc.get("title")
     if not isinstance(title, str) or not 1 <= len(title) <= TITLE_MAX:
@@ -435,7 +698,22 @@ def decode_add(payload, now, capacity=None, which=None, home=None,
         err = _existing_ok(target, workspace, lookup)
         if err:
             return None, err
-    trigger, err = _valid_trigger(doc.get("trigger"))
+    repeat, err = _valid_repeat(doc.get("repeat"), now)
+    if err:
+        return None, err
+    raw_trigger = doc.get("trigger")
+    if repeat is not None:
+        # the rule decides the time; the trigger may only add a provider
+        if raw_trigger is None:
+            raw_trigger = {"kind": "at"}
+        if not isinstance(raw_trigger, dict) \
+                or raw_trigger.get("kind") != "at":
+            return None, E_REPEAT
+        first = next_occurrence(repeat, now)
+        if first is None:
+            return None, E_REPEAT
+        raw_trigger = dict(raw_trigger, at=first)
+    trigger, err = _valid_trigger(raw_trigger)
     if err:
         return None, err
 
@@ -463,24 +741,212 @@ def decode_add(payload, now, capacity=None, which=None, home=None,
         "launch_token": None,
         "notified": {},
         "resets_at": None,
+        "rev": 1,
     }
+    if repeat is not None:
+        task["repeat"] = repeat
+    _arm(task, capacity)
+    return task, None
+
+
+def _arm(task, capacity):
+    """Set the waiting state a (new, edited or resumed) task starts in."""
+    trigger = task["trigger"]
+    task["resets_at"] = None
+    task["due_at"] = None
+    for k in ("reason", "target_wait_since", "reset_kind", "reset_limited"):
+        task.pop(k, None)
     if trigger["kind"] == "at":
         task["state"] = QUEUED
         task["due_at"] = trigger["at"]
     elif trigger["kind"] == "when_available":
         task["state"] = WAITING_FOR_CAPACITY
     else:                                   # on_reset
-        resets = _later_reset(_capacity_of(capacity, trigger["provider"]))
-        if isinstance(resets, int):
-            task["state"] = WAITING_FOR_RESET
-            task["resets_at"] = resets
-            task["due_at"] = resets
-        else:
-            task["state"] = WAITING_FOR_CAPACITY
-    return task, None
+        _await_reset(task, _reset_target(
+            _capacity_of(capacity, trigger["provider"])))
+        task["state"] = WAITING_FOR_CAPACITY if task["resets_at"] is None \
+            else WAITING_FOR_RESET
 
 
 # ---------------------------------------------------------------- mutations
+def _refuse_edit(task):
+    """(error|None): why this task cannot be edited, paused or resumed."""
+    if task is None:
+        return E_NO_TASK
+    if task["state"] == RUNNING:
+        return E_RUNNING_EDIT
+    if task["state"] in TERMINAL:
+        return E_FINISHED
+    if task.get("series"):
+        return E_RUN_EDIT
+    return None
+
+
+def _stamp_edit(task, now, what):
+    task["rev"] = int(task.get("rev") or 1) + 1
+    task["updated_at"] = int(now)
+    log = [e for e in (task.get("edits") or []) if isinstance(e, dict)]
+    log.append({"at": int(now), "rev": task["rev"], "what": what})
+    task["edits"] = log[-EDITS_KEPT:]
+
+
+def update_task(path, task_id, payload, now, capacity=None, which=None,
+                home=None, lookup=None):
+    """(task|None, error|None, current|None). The native edit: `payload` is
+    {"rev": N, <changed fields>}; fields left out keep their value. The
+    merged task passes the same validation as an add, then replaces the old
+    one under the store lock in ONE atomic save, with the same id and
+    created_at — any refusal leaves the armed task exactly as it was.
+    `rev` must be the revision the editor opened (older tasks count as 1):
+    a concurrent edit or a tick that already launched it is a refusal with
+    the current task, never an overwrite."""
+    doc, err = _decode_doc(payload)
+    if err:
+        return None, err, None
+    rev = doc.pop("rev", None)
+    if isinstance(rev, bool) or not isinstance(rev, int):
+        return None, E_FIELDS, None
+    if not doc:
+        return None, E_NO_CHANGE, None
+
+    def merged(task):
+        base = {k: copy.deepcopy(task[k]) for k in FIELDS
+                if task.get(k) is not None}
+        # a series' stored `at` is derived; its rule recomputes it
+        if base.get("repeat") is not None and "trigger" not in doc:
+            base["trigger"].pop("at", None)
+        target = doc.get("target")
+        if isinstance(target, dict) and target != base.get("target") \
+                and "harness" not in doc \
+                and target.get("kind") == TARGET_EXISTING:
+            base.pop("harness", None)
+        base.update(doc)
+        return {k: v for k, v in base.items() if v is not None}
+
+    # validate outside the lock (it may ask Herdr and the provider cache)...
+    seen, err = get_task(path, task_id)
+    if err:
+        return None, err, None
+    err = _refuse_edit(seen)
+    if err:
+        return None, err, seen
+    if rev != int(seen.get("rev") or 1):
+        return None, E_CONFLICT, seen
+    built, err = _build_task(merged(seen), now, capacity, which, home, lookup)
+    if err:
+        return None, err, seen
+    if built["trigger"]["kind"] == "at" and "repeat" not in built \
+            and "trigger" in doc and built["trigger"]["at"] <= now:
+        return None, E_PAST, seen
+    # ...then commit only if nothing moved in between
+    with _locked(path + ".lock"):
+        store, err = load_store(path, now=now)
+        if err:
+            return None, err, None
+        task = _find(store["tasks"], task_id)
+        err = _refuse_edit(task)
+        if err:
+            return None, err, task
+        if rev != int(task.get("rev") or 1):
+            return None, E_CONFLICT, task
+        if "trigger" not in doc and "repeat" not in doc:
+            # a words-only edit never moves the time: a series that is due
+            # right now must still run this occurrence
+            built["trigger"] = copy.deepcopy(task["trigger"])
+        changed = [k for k in FIELDS
+                   if built.get(k) != (task.get(k) if k != "target" else
+                                       task.get(k) or {"kind": TARGET_NEW})]
+        if not changed:
+            return None, E_NO_CHANGE, task
+        was_paused = task["state"] == PAUSED
+        timing = {"trigger", "repeat"} & set(changed)
+        keep = {k: task.get(k) for k in ("state", "due_at", "resets_at",
+                                         "reason", "reset_kind",
+                                         "reset_limited")}
+        for k in FIELDS + ("fingerprint", "state", "due_at", "resets_at",
+                           "reset_kind", "reset_limited"):
+            if k in built:
+                task[k] = built[k]
+            else:
+                task.pop(k, None)
+        task["launch_token"] = None
+        task.pop("target_wait_since", None)
+        if timing:
+            task["notified"] = {}
+            task.pop("reason", None)
+        else:
+            for k, v in keep.items():         # same wait, new words
+                if v is not None:
+                    task[k] = v
+                else:
+                    task.pop(k, None)
+            if task.get("state") == READY:
+                # re-judged by the next tick, from a state that kind of
+                # trigger can actually leave again
+                task["state"] = QUEUED if task["trigger"]["kind"] == "at" \
+                    else WAITING_FOR_RESET if task.get("resets_at") \
+                    else WAITING_FOR_CAPACITY
+        if "workspace" in changed:
+            task["workspace_label"] = ""
+        if was_paused:
+            task["state"] = PAUSED
+        _stamp_edit(task, now, sorted(changed))
+        save_store(store)
+    return task, None, None
+
+
+def pause_task(path, task_id, now):
+    """(task|None, error|None): hold a waiting task without losing it."""
+    with _locked(path + ".lock"):
+        store, err = load_store(path, now=now)
+        if err:
+            return None, err
+        task = _find(store["tasks"], task_id)
+        err = _refuse_edit(task)
+        if err is None and task["state"] == PAUSED:
+            err = E_PAUSED
+        if err:
+            return None, err
+        task["state"] = PAUSED
+        _stamp_edit(task, now, ["paused"])
+        save_store(store)
+    return task, None
+
+
+def resume_task(path, task_id, now, capacity=None):
+    """(task|None, error|None). A series resumes at its next FUTURE
+    occurrence; a one-off whose time passed while paused is refused (it
+    would fire the moment it is resumed). The provider is asked BEFORE the
+    lock: a slow read must never hold up the other verbs."""
+    seen, err = get_task(path, task_id)
+    if err:
+        return None, err
+    entry = None
+    if (seen.get("trigger") or {}).get("kind") == "on_reset":
+        entry = _capacity_of(capacity, seen["trigger"].get("provider"))
+    with _locked(path + ".lock"):
+        store, err = load_store(path, now=now)
+        if err:
+            return None, err
+        task = _find(store["tasks"], task_id)
+        err = _refuse_edit(task)
+        if err is None and task["state"] != PAUSED:
+            err = E_NOT_PAUSED
+        if err:
+            return None, err
+        if task.get("repeat"):
+            at = next_occurrence(task["repeat"], now)
+            if at is None:
+                return None, E_TZ
+            task["trigger"]["at"] = at
+        elif task["trigger"]["kind"] == "at" and task["trigger"]["at"] <= now:
+            return None, E_PAST
+        _arm(task, lambda _provider: entry)
+        _stamp_edit(task, now, ["resumed"])
+        save_store(store)
+    return task, None
+
+
 def add_task(path, task, now):
     """flock { load → duplicate checks (same id, or same fingerprint
     within 60 s) → append → save } → (task|None, error|None). No push on
@@ -516,6 +982,8 @@ def cancel_task(path, task_id, now):
             return None, E_RUNNING
         if task["state"] in TERMINAL:
             return None, E_FINISHED
+        # cancelling a series stops future occurrences; a run already on
+        # its way is its own task and keeps its own outcome
         task["state"] = CANCELLED
         task["finished_at"] = int(now)
         save_store(store)
@@ -574,16 +1042,46 @@ def _capacity_of(capacity, provider):
     return entry if isinstance(entry, dict) else None
 
 
-def _later_reset(entry):
-    """Max resets_at across the provider's windows, or None."""
-    if not entry:
-        return None
-    out = None
-    for w in entry.get("windows") or []:
-        r = w.get("resets_at") if isinstance(w, dict) else None
-        if isinstance(r, int) and not isinstance(r, bool):
-            out = r if out is None else max(out, r)
-    return out
+def _reset_target(entry):
+    """(resets_at|None, kind|None, limited): the renewal ON RESET waits for.
+
+    limited - a quota is used up now. Every used-up window has to renew before
+    anything runs, so it is the LAST of theirs; a window with allowance left
+    is never waited for. When the provider says it is used up but no window
+    says which one, the last reported reset is the safe answer.
+    not limited - nothing holds the provider back: the NEXT reported reset,
+    or the last one when the provider's state cannot be judged at all.
+    A tool-call allowance never limits prompts and is no candidate."""
+    def last(ws):
+        return max(ws, key=lambda w: w["resets_at"]) if ws else None
+    windows = [w for w in (entry or {}).get("windows") or []
+               if isinstance(w, dict) and w.get("measure") != "tool_calls"]
+    timed = [w for w in windows if isinstance(w.get("resets_at"), int)
+             and not isinstance(w.get("resets_at"), bool)]
+    state = (entry or {}).get("state")
+
+    def used_up(w):
+        pct = w.get("used_pct")
+        if pct is None:                       # the active-429 window
+            return state == "exhausted"
+        return pct >= USED_UP_PCT
+    spent = [w for w in windows if used_up(w)]
+    limited = bool(spent) or state == "exhausted"
+    if spent:
+        pick = last([w for w in timed if used_up(w)])
+    elif limited or state not in USABLE:
+        pick = last(timed)
+    else:
+        pick = min(timed, key=lambda w: w["resets_at"]) if timed else None
+    if pick is None:
+        return None, None, limited
+    return pick["resets_at"], pick.get("kind"), limited
+
+
+def _await_reset(task, target):
+    """Write down which renewal an ON RESET task waits for."""
+    task["resets_at"], task["reset_kind"], task["reset_limited"] = target
+    task["due_at"] = task["resets_at"]
 
 
 def _notify(notifier, task, kind):
@@ -623,21 +1121,69 @@ def _queued_tick(task, now, capacity):
     return _transition(task, task["state"], READY, now)
 
 
+def _renewed_early(task, entry, resets):
+    """The used-up window this task waits for has allowance again AND a new
+    period (a later reset, or none started yet). Allowance that merely comes
+    back inside the same period is what CAPACITY is for, not a reset."""
+    if not task.get("reset_limited") or not task.get("reset_kind"):
+        return False
+    for w in entry.get("windows") or []:
+        if isinstance(w, dict) and w.get("kind") == task["reset_kind"] \
+                and w.get("measure") != "tool_calls" \
+                and w.get("used_pct") is not None:
+            r = w.get("resets_at")
+            return r is None or r > resets + RESET_JITTER_S
+    return False
+
+
+def _confirms(task, entry, resets):
+    """The provider reports usable capacity, from a reading that knows of the
+    renewal: it was taken after it, or shows the window's new period. (A
+    passed window is dropped from an older reading, whose remaining windows
+    would look usable without saying anything about this one.)"""
+    if not entry or entry.get("state") not in USABLE:
+        return False
+    if (entry.get("observed_at") or 0) >= resets:
+        return True
+    return any(isinstance(w, dict) and w.get("kind") == task.get("reset_kind")
+               and (w.get("resets_at") is None or w["resets_at"] > resets)
+               for w in entry.get("windows") or [])
+
+
 def _reset_tick(task, now, capacity):
-    entry = _capacity_of(capacity, (task.get("trigger") or {}).get("provider"))
+    """ON RESET: the limiting quota renews, THEN the provider confirms usable
+    capacity, then it runs - once. Until the renewal the target follows what
+    the provider reports; after it, only a used-up quota can move it on (the
+    renewed window's own next reset must not, or it would never run)."""
+    provider = (task.get("trigger") or {}).get("provider")
+    entry = _capacity_of(capacity, provider)
     resets = task.get("resets_at")
-    late = _later_reset(entry)
-    if isinstance(late, int) and isinstance(resets, int) and late > resets:
-        task["resets_at"] = late              # refresh if the reset moved later
-        if (task.get("trigger") or {}).get("kind") == "on_reset":
-            task["due_at"] = late
-        resets = late
-    if not isinstance(resets, int) or now < resets:
+    if not isinstance(resets, int):           # hand-edited store: arm again
+        task["state"] = WAITING_FOR_CAPACITY
         return None
-    if entry and entry.get("state") == "exhausted":
+    target = _reset_target(entry)
+    if now < resets:
+        if target[2] is False and entry and entry.get("state") in USABLE \
+                and task.get("reset_limited"):
+            if not _renewed_early(task, entry, resets):
+                return None                   # room, but no reset: keep waiting
+            task["resets_at"] = task["due_at"] = int(now)
+            return _transition(task, task["state"], READY, now)
+        if target[0] is not None and target[0] > now \
+                and (target[2] or entry.get("state") in USABLE):
+            _await_reset(task, target)
         return None
-    # fresh sample not exhausted, or no evidence of a newer 429 → READY
-    return _transition(task, task["state"], READY, now)
+    if target[2]:                             # still, or again, used up
+        if target[0] is not None and target[0] > now:
+            _await_reset(task, target)
+        task.pop("reason", None)
+        return None
+    if _confirms(task, entry, resets):
+        task.pop("reason", None)
+        return _transition(task, task["state"], READY, now)
+    task["reason"] = "waiting for %s to confirm capacity" \
+        % (provider or "")[:16]
+    return None
 
 
 def _no_capacity_reason(provider):
@@ -645,9 +1191,34 @@ def _no_capacity_reason(provider):
     return "%s does not report capacity to this host" % (provider or "")[:16]
 
 
+def _unknown_reset_tick(task, now, entry):
+    """ON RESET armed without a reset time. (handled, event|None): a used-up
+    quota with allowance again has renewed; a reset time that turns up is
+    waited for; usable capacity alone is NOT a reset and never runs it."""
+    target = _reset_target(entry)
+    if target[2]:
+        task["reset_limited"] = True
+    usable = bool(entry) and entry.get("state") in USABLE
+    if usable and task.get("reset_limited") and not target[2]:
+        return False, None                    # renewed: run it as usable
+    if target[0] is not None and target[0] > now and (usable or target[2]):
+        task.pop("reason", None)
+        _await_reset(task, target)
+        return True, _transition(task, task["state"], WAITING_FOR_RESET, now)
+    if usable:
+        task["reason"] = "%s reports no coming reset" % (
+            (task.get("trigger") or {}).get("provider") or "")[:16]
+        return True, None
+    return False, None                        # used up or silent: as below
+
+
 def _capacity_tick(task, now, capacity):
     entry = _capacity_of(capacity, (task.get("trigger") or {}).get("provider"))
-    if entry and entry.get("state") in ("ready", "pressure", "critical"):
+    if (task.get("trigger") or {}).get("kind") == "on_reset":
+        handled, ev = _unknown_reset_tick(task, now, entry)
+        if handled:
+            return ev
+    if entry and entry.get("state") in USABLE:
         task.pop("reason", None)              # moving again
         return _transition(task, task["state"], READY, now)
     if entry and entry.get("state") == "exhausted":
@@ -660,12 +1231,25 @@ def _capacity_tick(task, now, capacity):
     return None
 
 
+def _snap_predates_launch(task, snap):
+    """D-W51-01: a snapshot taken before this task's launch was accepted
+    knows nothing about it — a missing or idle pane in it is no evidence
+    that the session ended. Unstamped snapshots/tasks are judged as before."""
+    taken, launched = snap.get(TAKEN_AT), task.get("launched_at")
+    if not isinstance(taken, (int, float)) \
+            or not isinstance(launched, (int, float)):
+        return False
+    # a snapshot can only trail a launch by the time one tick takes; any
+    # larger gap means the clock was set back, not that it is old
+    return 0 < launched - taken <= OVERLAP_MAX_S
+
+
 def _running_tick(task, now, snap):
     """Crash/finish dispositions for RUNNING tasks. No snapshot → no
     evidence, leave alone. A pane the launcher never recorded and that
     nothing can match is a crash → FAILED `interrupted` (never
     relaunched). A recorded pane that is gone → DONE `session ended`."""
-    if not isinstance(snap, dict):
+    if not isinstance(snap, dict) or _snap_predates_launch(task, snap):
         return None
     panes = [p for p in (snap.get("panes") or []) if isinstance(p, dict)]
     pane_id = task.get("pane_id")
@@ -677,6 +1261,108 @@ def _running_tick(task, now, snap):
                 return None                   # working/blocked/unknown: still going
         return _transition(task, task["state"], DONE, now, failure="session ended")
     return _transition(task, task["state"], FAILED, now, failure="interrupted")
+
+
+def run_id_of(series_id, occurrence):
+    """One id per (series, occurrence) for ever: the duplicate guard."""
+    day = time.strftime("%Y%m%d", time.gmtime(occurrence))
+    return "t-%s-%s" % (day, hashlib.sha256(
+        ("%s@%d" % (series_id, occurrence)).encode("ascii")).hexdigest()[:8])
+
+
+def _record_skip(series, due, now, reason):
+    """Write down that `due` never ran. A long outage misses more than `due`:
+    `count` and `through` say how many and up to which. Misses that follow one
+    another for one reason are one entry, so a night of them does not push
+    the week before out of the list. `last_skip` stays what it always was."""
+    rule, through, count = series["repeat"], due, 1
+    if rule.get("every") == "interval":       # counted, not walked
+        step = rule["minutes"] * 60
+        count += max(0, int(now - due) // step)
+        through += (count - 1) * step
+    while rule.get("every") != "interval":
+        at = next_occurrence(rule, through)
+        if at is None or at > now:
+            break
+        through, count = at, count + 1
+    skips = [s for s in series.get("skips") or [] if isinstance(s, dict)]
+    last = skips[-1] if skips else None
+    if last and last.get("reason") == reason and next_occurrence(
+            rule, last.get("through", last["at"])) == due:
+        last["through"] = through
+        last["count"] = last.get("count", 1) + count
+    else:
+        entry = {"at": due, "reason": reason}
+        if count > 1:
+            entry.update(through=through, count=count)
+        skips.append(entry)
+    series["skips"] = skips[-SERIES_SKIPS_KEPT:]
+    series["last_skip"] = {"at": due, "reason": reason}
+
+
+def _series_tick(series, tasks, now):
+    """Advance one armed series. Returns the run to append, or None. The
+    caller persists the run and the moved due_at together."""
+    rule = series["repeat"]
+    due = series.get("due_at")
+    upcoming = next_occurrence(rule, now)
+    if upcoming is None:
+        return None                           # zone data vanished: hold
+    if not isinstance(due, (int, float)) or due > upcoming:
+        # the clock was set back (or the row is damaged): re-aim. The run id
+        # below still refuses any occurrence that already ran.
+        series["due_at"] = series["trigger"]["at"] = due = upcoming
+        if series.get("skips"):               # what a wrong clock "missed" was not
+            series["skips"] = [s for s in series["skips"]
+                               if s.get("through", s["at"]) <= now]
+    if now < due:
+        return None
+    due = int(due)
+    series["due_at"] = series["trigger"]["at"] = upcoming
+
+    rid = run_id_of(series["id"], due)
+    if any(t.get("id") == rid for t in tasks):
+        return None                           # this occurrence already ran
+    grace = REPEAT_GRACE_S
+    if rule["every"] == "interval":
+        grace = min(grace, rule["minutes"] * 60)
+    if now - due > grace:
+        _record_skip(series, due, now, "the host was not running")
+        return None
+    if any(t.get("series") == series["id"] and t.get("state") not in TERMINAL
+           for t in tasks if isinstance(t, dict)):
+        _record_skip(series, due, now, "the previous run was still active")
+        return None
+    run = {k: copy.deepcopy(series[k]) for k in (
+        "title", "prompt", "workspace", "workspace_label", "harness",
+        "target", "fingerprint") if k in series}
+    trigger = {"kind": "at", "at": due}
+    if (series["trigger"] or {}).get("provider"):
+        trigger["provider"] = series["trigger"]["provider"]
+    run.update({
+        "id": rid, "trigger": trigger, "state": QUEUED, "due_at": due,
+        "created_at": int(now), "started_at": None, "finished_at": None,
+        "pane_id": None, "failure": None, "launch_token": None,
+        "notified": {}, "resets_at": None, "rev": 1,
+        "series": series["id"], "occurrence": due})
+    series["last_run"] = rid
+    return run
+
+
+def _prune_runs(tasks):
+    """Bound a series' finished runs (its prompts are copies); every other
+    task's history is untouched. Newest kept."""
+    by = {}
+    for t in tasks:
+        if isinstance(t, dict) and t.get("series") \
+                and t.get("state") in TERMINAL:
+            by.setdefault(t["series"], []).append(t)
+    drop = set()
+    for runs in by.values():
+        runs.sort(key=lambda t: t.get("occurrence") or 0, reverse=True)
+        drop.update(id(t) for t in runs[SERIES_RUNS_KEPT:])
+    if drop:
+        tasks[:] = [t for t in tasks if id(t) not in drop]
 
 
 def _pane_row(snap, pane_id):
@@ -753,7 +1439,8 @@ def reconcile(path, now, snap):
                 if not isinstance(task, dict):
                     continue
                 if task.get("state") != RUNNING or not task.get("pane_id") \
-                        or not task.get("started_at"):
+                        or not task.get("started_at") \
+                        or _snap_predates_launch(task, snap):
                     continue                    # tick owns every other call
                 row = _pane_row(snap, task["pane_id"])
                 if row is None:
@@ -781,12 +1468,20 @@ def tick(store, now, snap, capacity, launcher, notifier,
     flock (run_tick does)."""
     events = []
     launches = []
+    taken_panes = set()       # existing panes this very pass dispatches to
     for task in store.get("tasks", []):
         if not isinstance(task, dict):
             continue
         st = task.get("state")
-        if st in TERMINAL:
-            continue                          # terminal states are immutable
+        if st in TERMINAL or st == PAUSED:
+            continue                          # immutable / held by the user
+        if task.get("repeat"):
+            run = _series_tick(task, store["tasks"], now)
+            if run is not None:
+                # joins this same pass; persisted together with the series'
+                # new due_at before anything launches
+                store["tasks"].append(run)
+            continue
         if st == RUNNING:
             ev = _running_tick(task, now, snap)
         elif st == QUEUED:
@@ -820,15 +1515,20 @@ def tick(store, now, snap, capacity, launcher, notifier,
                                    "failure": verdict})
                     _notify(notifier, task, "failed")
                     continue
+                if _target_of(task).get("pane") in taken_panes:
+                    continue                  # one prompt per pane per pass
+                taken_panes.add(_target_of(task).get("pane"))
                 task.pop("target_wait_since", None)
             task["launch_token"] = uuid.uuid4().hex
             events.append(_transition(task, READY, RUNNING, now))
             launches.append(task)
+    _prune_runs(store["tasks"])
     save_store(store)                         # RUNNING + tokens on disk FIRST
     for task in launches:
         ok, pane_id, err = _launch_one(launcher, task)
         if ok:
             task["pane_id"] = pane_id
+            task["launched_at"] = time.time()  # the launcher has its proof
             _notify(notifier, task, "started")
         else:
             task["state"] = FAILED
@@ -861,9 +1561,16 @@ def _launch_one(launcher, task):
 def run_tick(path, now=None, snap=None, capacity=None, launcher=None,
              notifier=None, started_at_of=None):
     """The flock-serialized entry point (one tick at a time per host).
-    (summary|None, error|None); a corrupt/quarantined store refuses here."""
-    now = time.time() if now is None else now
+    (summary|None, error|None); a corrupt/quarantined store refuses here.
+    `snap` may be a callable: it is then taken INSIDE the lock, so a tick
+    that waited for an overlapping one never judges — or dispatches — from
+    the world as it was before that tick's launches (D-W51-01)."""
     with _locked(path + ".lock"):
+        if callable(snap):
+            snap = snap()
+            if snap is None:
+                return None, E_NO_HERDR
+        now = time.time() if now is None else now
         store, err = load_store(path, now=now)
         if err:
             return None, err
@@ -883,16 +1590,23 @@ def project(task):
     out = {}
     for k in ("id", "title", "workspace", "workspace_label", "harness",
               "trigger", "state", "due_at", "created_at", "started_at",
-              "finished_at", "pane_id", "failure"):
+              "finished_at", "pane_id", "failure", "rev", "updated_at",
+              "repeat", "series", "occurrence", "last_run", "last_skip",
+              "skips"):
         v = task.get(k)
         if v is None:
             continue
-        out[k] = copy.deepcopy(v) if isinstance(v, dict) else v
+        out[k] = copy.deepcopy(v) if isinstance(v, (dict, list)) else v
+    if isinstance(task.get("launched_at"), (int, float)):
+        # the agent took the prompt: DELIVERY, distinct from the outcome
+        out["delivered_at"] = int(task["launched_at"])
+    out.setdefault("rev", 1)
     t = task.get("target")                    # §7.3: the kind word only
     if isinstance(t, dict) and t.get("kind") in (TARGET_NEW,
                                                  TARGET_EXISTING):
         out["target"] = t["kind"]
-    if task.get("state") == WAITING_FOR_CAPACITY and task.get("reason"):
+    if task.get("state") in (WAITING_FOR_CAPACITY, WAITING_FOR_RESET) \
+            and task.get("reason"):
         out["reason"] = task["reason"]
     return out
 
@@ -913,8 +1627,8 @@ def _section_tasks(tasks):
 
 def snapshot_section(now=None, home=None, snap=None):
     """(section|None, "schedule") for the snapshot assembler — never
-    raises, never contains prompt text. available is False when the tick
-    driver (the user timer) is missing or the store refuses. When the
+    raises, never contains prompt text. available is False when nothing drives
+    the tick here (driven()) or the store refuses. When the
     caller passes the herdr snapshot it already fetched (snap=), RUNNING
     tasks are reconciled first under a non-blocking flock (§7.3 latency:
     DONE when the pane is idle/done after dispatch or gone) — the
@@ -929,8 +1643,15 @@ def snapshot_section(now=None, home=None, snap=None):
             store, err = load_store(path, now=now, quarantine=False)
             if err is None:
                 tasks = store["tasks"]
-        ok = err is None and timer_installed(home)
-        return {"available": ok, "tasks": [] if err else _section_tasks(tasks)
-                }, "schedule"
+        ok = err is None and driven(home, now)
+        # `features` (v0.3.3) names the edit verbs this host answers; an
+        # older phone ignores it, an older host never sends it
+        return {"available": ok, "features": list(FEATURES),
+                "tz": host_zone(home),
+                "driver": driver(home, now),
+                # the list below is cut to the newest; this says of how many
+                "finished": sum(1 for t in tasks
+                                if t.get("state") in TERMINAL),
+                "tasks": [] if err else _section_tasks(tasks)}, "schedule"
     except Exception:
         return None, "schedule"

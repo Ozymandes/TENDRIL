@@ -50,6 +50,7 @@ import shlex
 import stat
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 # ---------- tunables (module-level so tests can patch) ----------
@@ -202,6 +203,8 @@ def _fresh_entry(size, mtime):
             # v3 additions (content-free, see _event/_open_call)
             "events": [],                # wire events, <= TRAIL_MAX, newest last
             "stop_reason": None,         # last assistant stopReason (children)
+            "stop_detail": None,         # v0.3.1: class word only (no text)
+            "cwd": None,                 # v0.3.1: the harness's own recorded cwd
             "last_prompt_at": None, "last_assistant_at": None,
             "last_error_ts": None}
 
@@ -289,6 +292,50 @@ def _sanitize_base(name):
     """File basename safe for the wire: [A-Za-z0-9._-], <= 40 chars."""
     out = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:40]
     return out if out.strip("_") else None   # pure punctuation: nothing to show
+
+
+# ---------- cwd disclosure (v0.3.1, user-approved 2026-11-07) ----------
+CWD_MAX_BYTES = 512         # longer recorded paths are OMITTED, never truncated
+# Display-spoofing gate: control, format (bidi overrides/isolates U+202A-
+# 202E, U+2066-2069, zero-width, BOM), line/paragraph separators, private
+# use, surrogates and unassigned code points all reject; ordinary letters,
+# marks, symbols and spaces (café-✓, CJK, "my dir") pass.
+_CWD_BAD_CATS = frozenset(("Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn"))
+
+def wire_cwd(raw):
+    """Wire-safe absolute path for the v0.3.1 per-session `cwd` field, or
+    None (omit). Deliberately narrow user-approved exception to the no-cwd
+    invariant: the working directory of a session the paired phone already
+    sees, over the existing authenticated channel. Rules: str, non-empty,
+    starts with "/"; any character whose unicodedata.category is Cc, Cf,
+    Zl, Zp, Co, Cs or Cn rejects (NUL, newline, C1, bidi overrides and
+    isolates, zero-width, BOM, surrogates, unassigned — display spoofing
+    stays off the wire); any "." or ".." component REJECTS — no
+    meaning-changing rewrites (with symlinks, /a/../b is not guaranteed to
+    be the directory the harness recorded); the ONLY rewrites are cosmetic:
+    repeated slashes collapse and a trailing slash is stripped (except
+    root). No stat, no symlink resolution, no env expansion, no directory
+    reads. Must encode to UTF-8 within CWD_MAX_BYTES, else OMITTED
+    entirely (a truncated path looks real but is wrong). Any failure
+    returns None; the caller omits cwd + cwd_source together."""
+    if not isinstance(raw, str) or not raw or not raw.startswith("/"):
+        return None
+    for ch in raw:
+        if ord(ch) < 0x20 or ord(ch) == 0x7f:
+            return None
+        if unicodedata.category(ch) in _CWD_BAD_CATS:
+            return None
+    comps = [c for c in raw.split("/") if c]
+    if "." in comps or ".." in comps:
+        return None
+    out = "/" + "/".join(comps)
+    try:
+        blob = out.encode("utf-8", "strict")
+    except (ValueError, UnicodeEncodeError):
+        return None
+    if len(blob) > CWD_MAX_BYTES:
+        return None
+    return out
 
 
 def _arg_base(args):
@@ -389,6 +436,13 @@ def _pi_usage(entry, out, inp, cache_read, cache_write, cost_total):
 
 def _pi_obj(d, entry):
     t = d.get("type")
+    if t == "session":
+        # v0.3.1: the session header's own recorded cwd (user-approved
+        # disclosure). First line read already bounded; stored as-is here,
+        # wire_cwd() sanitises at emit time.
+        if entry.get("cwd") is None and isinstance(d.get("cwd"), str):
+            entry["cwd"] = d["cwd"]
+        return
     if t == "model_change":
         _touch(entry, _iso_to_epoch(d.get("timestamp")))
         if isinstance(d.get("modelId"), str):
@@ -419,6 +473,10 @@ def _pi_obj(d, entry):
         if isinstance(m.get("stopReason"), str):
             entry["stop_reason"] = m["stopReason"]
             entry["stop_at"] = ts
+            # v0.3.1: classified from this record's errorMessage in place;
+            # only the class word is kept (see _classify_stop).
+            entry["stop_detail"] = _classify_stop(m["stopReason"],
+                                                  m.get("errorMessage"))
         u = m.get("usage")
         if isinstance(u, dict):
             c = u.get("cost")
@@ -484,10 +542,11 @@ def _pi_line(raw, entry):
             if b'"toolCall"' not in raw and b'"text"' in raw:
                 _event(entry, "reply", None, False, None)
         return
-    # cheapest markers first: toolResult lines dominate, then assistant usage
+    # cheapest markers first: toolResult lines dominate, then assistant usage;
+    # the session header (v0.3.1 cwd source) parses only on this marker
     if b'"toolCallId"' in raw or b'"usage"' in raw or b'"role":"user"' in raw \
             or b'"role":"assistant"' in raw or b'model_change' in raw \
-            or b'thinking_level_change' in raw:
+            or b'thinking_level_change' in raw or b'"type":"session"' in raw:
         try:
             d = json.loads(raw)
         except Exception:
@@ -508,6 +567,10 @@ def _cl_usage(entry, out, inp, cache_read, cache_write):
 
 def _cl_obj(d, entry):
     t = d.get("type")
+    # v0.3.1: claude entries record their cwd on every line; the FIRST one
+    # seen is the session-start directory (user-approved disclosure).
+    if entry.get("cwd") is None and isinstance(d.get("cwd"), str):
+        entry["cwd"] = d["cwd"]
     ts = _iso_to_epoch(d.get("timestamp"))
     if t == "assistant":
         _touch(entry, ts)
@@ -519,9 +582,21 @@ def _cl_obj(d, entry):
         if isinstance(d.get("effort"), str):     # recorded by the harness
             entry["effort"] = d["effort"]
         sr = m.get("stop_reason")
-        if isinstance(sr, str):
+        if d.get("isApiErrorMessage") is True:
+            # v0.3.1: the harness's own API-error record (real shape:
+            # assistant entry, isApiErrorMessage=true, the failed request
+            # reports stop_reason "stop_sequence", error text in
+            # message.content[].text). Normalised to the internal error
+            # stop so last_stop can carry it, and classified from the
+            # bounded text — class word only, the text is never kept.
+            entry["stop_reason"] = "error"
+            entry["stop_at"] = ts
+            entry["stop_detail"] = _classify_stop("error",
+                                                  _cl_error_text(m))
+        elif isinstance(sr, str):
             entry["stop_reason"] = sr
             entry["stop_at"] = ts
+            entry["stop_detail"] = None      # a newer stop clears the class
         u = m.get("usage")
         if isinstance(u, dict):
             _cl_usage(entry, _num(u.get("output_tokens")),
@@ -598,6 +673,87 @@ def _cl_line(raw, entry):
             return
         if isinstance(d, dict):
             _cl_obj(d, entry)
+
+
+# ---------- last stop classification (v0.3.1) ----------
+# WHY the last recorded turn stopped: a CLOSED vocabulary derived ONLY from
+# the stop record's own status word and error text (pi message.errorMessage,
+# Claude Code's API-error record text). The text is classified IN PLACE and
+# never stored: the entry keeps the class word only, so neither the cache
+# nor the wire ever carries transcript error text.
+_STOP_CLASSES = ("provider_limited", "overloaded", "auth", "network",
+                 "context_overflow", "cancelled", "unknown")
+
+# Producer shapes put the HTTP status at the very START of the error text
+# ("429: {...}" from pi, "API Error: 429 ..." from Claude Code). Only a
+# leading code classifies, so a number that merely appears mid-prose (a
+# token count, a window size) can never classify alone — such texts fall
+# through to the word patterns below, then to unknown.
+_RE_STOP_CODE = re.compile(r"^(?:api error:\s*)?(429|529|503|401|403)\b")
+_STOP_CODE_CLASS = {"429": "provider_limited", "529": "overloaded",
+                    "503": "overloaded", "401": "auth", "403": "auth"}
+
+# Ordered word evidence (lowercased substring match); first match wins.
+# Cancelled is checked first in _classify_stop (it is usually the status
+# word itself, not text). Patterns are placed so the specific classes
+# (limit/overload/auth/context) beat the broader network wording.
+_STOP_PATTERNS = (
+    ("provider_limited",
+     ("rate limit", "rate_limit", "ratelimit", "usage limit",
+      "hit your", "quota", "too many requests")),
+    ("overloaded",
+     ("overloaded", "service unavailable", "capacity")),
+    ("auth",
+     ("invalid api key", "invalid_api_key", "authentication",
+      "unauthorized", "api key", "oauth", "forbidden", "permission")),
+    ("context_overflow",
+     ("context length", "context window", "context limit",
+      "context_length_exceeded", "prompt is too long", "prompt too long",
+      "too many tokens", "maximum context")),
+    ("network",
+     ("econnreset", "econnrefused", "econnaborted", "econn", "etimedout",
+      "eai_again", "timed out", "timeout", "connection", "network",
+      "fetch failed", "socket", "dns", "getaddrinfo", "gateway")),
+)
+
+# A user abort named in text (rare: pi's aborted stop is the status word
+# itself; this only catches aborts recorded under another stop reason).
+_STOP_ABORT_TEXT = ("operation was aborted", "aborted by user",
+                    "user aborted", "interrupted by user")
+
+
+def _classify_stop(stop_reason, error_text):
+    """The closed-vocabulary class for one stop record, or None when the
+    record carries no evidence beyond the bare stop word (the field is then
+    omitted — never guessed)."""
+    if stop_reason == "aborted":
+        return "cancelled"           # the status word is the evidence
+    if not isinstance(error_text, str) or not error_text:
+        return None
+    low = error_text.lower()
+    if any(w in low for w in _STOP_ABORT_TEXT):
+        return "cancelled"
+    code = _RE_STOP_CODE.match(low)
+    if code:
+        return _STOP_CODE_CLASS[code.group(1)]
+    for cls, words in _STOP_PATTERNS:
+        if any(w in low for w in words):
+            return cls
+    return "unknown"
+
+
+def _cl_error_text(m):
+    """Bounded classification input from a Claude Code API-error record's
+    message.content text items. Used ONLY to classify; never stored."""
+    c = m.get("content")
+    parts = []
+    if isinstance(c, list):
+        for it in c:
+            if isinstance(it, dict) and isinstance(it.get("text"), str):
+                parts.append(it["text"])
+    elif isinstance(c, str):
+        parts.append(c)
+    return " ".join(parts)[:2048]
 
 
 # ---------- incremental scan driver ----------
@@ -958,6 +1114,12 @@ def _emit(harness, entry, status, now, home=None):
         v = entry.get(k)
         if isinstance(v, str) and v:
             out[k] = v
+    # v0.3.1: the transcript's own recorded cwd (sanitised here; remote-agents
+    # re-validates at the wire boundary). Absent when the harness recorded
+    # none or the value fails wire_cwd.
+    _cwd = wire_cwd(entry.get("cwd"))
+    if _cwd:
+        out["cwd"] = _cwd
     out.update(_provenance(harness, entry, home))
     cw, cws = _context_window(harness, entry.get("provider"),
                               entry.get("model"), home)
@@ -1001,8 +1163,24 @@ def _emit(harness, entry, status, now, home=None):
     if status not in ("working", "blocked") and _stop_is_last(entry):
         if _error_stop(sr):
             out["last_stop"] = "error"
+            # v0.3.1: the stop's own evidence — a closed-vocabulary class
+            # (host-classified from the record's error text; the text never
+            # leaves the host) and the stop's own time. Optional, only with
+            # last_stop. A pre-upgrade cache entry carries no class: the
+            # field stays omitted until the next stop is scanned.
+            sd = entry.get("stop_detail")
+            if isinstance(sd, str) and sd in _STOP_CLASSES:
+                out["last_stop_detail"] = sd
+            sa = entry.get("stop_at")
+            if isinstance(sa, (int, float)):
+                out["last_stop_at"] = int(sa)
         elif _aborted_stop(sr):
             out["last_stop"] = "aborted"
+            # the persisted stop_reason IS the evidence (old caches have it)
+            out["last_stop_detail"] = "cancelled"
+            sa = entry.get("stop_at")
+            if isinstance(sa, (int, float)):
+                out["last_stop_at"] = int(sa)
     if entry.get("trail"):
         out["trail"] = entry["trail"]
     events = entry.get("events")
@@ -1084,8 +1262,11 @@ def _short_id(*cands):
 
 def _pi_header(path):
     """Whitelist projection of a pi session header (first line, <= 4 KB):
-    id / parentSession / name / timestamp ONLY — never cwd. {} when the file
-    exists but has no parseable session header; None when unreadable."""
+    id / parentSession / name / timestamp ONLY. {} when the file
+    exists but has no parseable session header; None when unreadable.
+    (v0.3.1, user-approved 2026-11-07: the PARENT transcript's header cwd is
+    now read by the telemetry scan — see wire_cwd / _pi_obj — but this
+    child-verification projection still exposes no cwd.)"""
     try:
         with open(path, "rb") as f:
             head = f.read(HEADER_BYTES)
@@ -1107,6 +1288,45 @@ def _pi_header(path):
     if ts is not None:
         out["ts"] = ts
     return out
+
+
+# v0.3.1 cache compatibility: the per-file cache persists on disk across
+# process runs (CACHE_FILE). Entries written by the pre-cwd (<= v0.3.0)
+# code carry no "cwd" key and their scan offset is already PAST the pi
+# header / first claude lines, so a plain scan would never see the recorded
+# cwd. Such entries get ONE bounded head read (below); new-format entries
+# always carry the key ("cwd": None is itself the tried-and-failed marker),
+# so the read happens at most once per session.
+_CWD_BACKFILL_LINES = 64       # max head lines read ...
+_CWD_BACKFILL_BYTES = 65536    # ... per line, and the read stops at cwd
+
+def _backfill_cwd(path):
+    """Bounded one-time head read for a pre-v0.3.1 cache entry: the first
+    few lines of the ALREADY safety-gated transcript (pi header line 1,
+    claude's first entries), mined for the recorded cwd ONLY. Never runs
+    the line handlers, so no accumulator (usage/events/trail) is touched or
+    double-counted, and the scan offset is not moved. Returns the recorded
+    string or None — None is STORED as the marker, so the read happens at
+    most once per session regardless of outcome."""
+    try:
+        with open(path, "rb") as f:
+            for _ in range(_CWD_BACKFILL_LINES):
+                raw = f.readline(_CWD_BACKFILL_BYTES)
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    break            # partial/huge line: give up, omit
+                if len(raw) > HUGE_LINE:
+                    continue         # image-bearing line: never json.loads
+                try:
+                    d = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(d, dict) and isinstance(d.get("cwd"), str):
+                    return d["cwd"]
+    except OSError:
+        return None
+    return None
 
 
 def _jsonl_candidates(*dirs):
@@ -1588,6 +1808,10 @@ def for_agents(agents, budget=BUDGET_S, cache_path=None, home=None, now=None):
                             entry = _fresh_parent(st.st_size, st.st_mtime)
                         entry.setdefault("children", {})
                         entry.setdefault("child_headers", {})
+                        if "cwd" not in entry:
+                            # pre-v0.3.1 cache entry: one bounded head read
+                            # for the recorded cwd (see _backfill_cwd)
+                            entry["cwd"] = _backfill_cwd(path)
                         _scan(path, entry, harness, deadline, hard)
                         if harness in ("pi", "claude"):
                             try:

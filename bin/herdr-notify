@@ -511,7 +511,8 @@ def watch():
     state = {}
     sync = {"sig": None, "last": 0.0, "pending": False}
     gap = False  # first failed poll must not hit an unbound local
-    while True:
+    keeper = os.environ.get("TENDRIL_KEEPER")   # started by `tendril keep`: it ends with it
+    while not keeper or os.getppid() == int(keeper):
         sd_notify("WATCHDOG=1")  # feed systemd watchdog every cycle
         if poll(state, cfg, allow_push=True, sync=sync):
             gap = False

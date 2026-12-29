@@ -182,6 +182,16 @@ if ! grep -Eq '^[[:space:]]*extra-keys[[:space:]]*=' "$PROPS" 2>/dev/null; then
     printf '%s\n' "$_ek_row" >> "$PROPS"
     _ek_changed=1
 fi
+# Samsung's stock keyboard composes words even where Termux says there is no
+# text field, and Termux passes on only what is committed: letters would never
+# reach the terminal. Termux's own switch for it; a line of the user's stands.
+case $(getprop ro.product.manufacturer 2>/dev/null) in
+    [Ss][Aa][Mm][Ss][Uu][Nn][Gg])
+        if ! grep -Eq '^[[:space:]]*enforce-char-based-input[[:space:]]*=' "$PROPS" 2>/dev/null; then
+            printf 'enforce-char-based-input = true\n' >> "$PROPS"
+            _ek_changed=1
+        fi ;;
+esac
 [ "$_ek_changed" -eq 1 ] && termux-reload-settings >>"$LOG" 2>&1 || true
 
 # ---------------------------------------------------------------- phone key

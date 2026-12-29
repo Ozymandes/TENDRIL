@@ -49,7 +49,7 @@ AGENTS = [
      "agent_session": "pi-s1", "terminal_title": "pi secret title"},
     {"pane_id": "w15:p2", "workspace_id": "w15", "tab_id": "w15:t2",
      "agent": "claude", "agent_status": "weird-status", "focused": False,
-     "cwd": "/home/u/more-secret", "agent_session": "cl-s1",
+     "cwd": "/home/u/claude-project", "agent_session": "cl-s1",
      "terminal_title": "claude secret title"},
 ]
 
@@ -78,7 +78,10 @@ DOC_KEYS = {"version", "host", "generated_at", "focused_workspace",
 WS_KEYS = {"id", "label", "number", "focused", "agents"}
 AGENT_KEYS = {"pane_id", "tab_id", "agent", "status", "focused",
               "harness", "prompt_ready",
-              "title", "title_source"}  # §11 session titles (additive)
+              "title", "title_source",  # §11 session titles (additive)
+              # v0.3.1 (optional, user-approved): cwd arrives only when a
+              # source had one; both fields appear together or not at all.
+              "cwd", "cwd_source"}
 
 
 class SnapshotCommand(unittest.TestCase):
@@ -159,23 +162,35 @@ class SnapshotCommand(unittest.TestCase):
             {"pane_id": "w15:p1", "tab_id": "w15:t1", "agent": "pi",
              "status": "working", "focused": True, "harness": "pi",
              "prompt_ready": False,
+             "cwd": "/home/u/Projects/tendril", "cwd_source": "pane",
              "title": "tendril \u00b7 Pi", "title_source": "workspace"},
             {"pane_id": "w15:p2", "tab_id": "w15:t2", "agent": "claude",
              "status": "unknown", "focused": False, "harness": "claude",
              "prompt_ready": False,
+             "cwd": "/home/u/claude-project", "cwd_source": "pane",
              "title": "tendril \u00b7 Claude", "title_source": "workspace"},
         ])
 
-    def test_never_leaks_cwd_titles_or_sessions(self):
+    def test_never_leaks_titles_or_sessions_cwd_is_the_v031_exception(self):
         self.assertEqual(self.main(["snapshot"]), 0)
         text = self.out.getvalue()
         # §11: a resolved session title is AUTHORED/locally-derived wire
-        # data (CONTRACT-0.2.md §8); everything else here stays banned —
-        # cwd, TERMINAL titles (content-derived), the agent_session mapping,
-        # home paths and any secret.
-        for needle in ("cwd", "terminal_title", "agent_session",
-                       "/home/u", "secret"):
+        # data (CONTRACT-0.2.md §8); terminal titles (content-derived), the
+        # agent_session mapping and every secret-shaped value stay banned.
+        # v0.3.1 (user-approved 2026-11-07) narrows the no-cwd invariant to
+        # ONE sanitized per-session field pair: "secret" still never appears,
+        # which proves foreground_cwd (/home/u/secret), the pane-only cwd
+        # (/home/u/pane-secret) and the agent-less workspace cwd
+        # (/home/u/ws-secret) never leak — only the agent rows' own cwd does.
+        for needle in ("terminal_title", "agent_session", "secret"):
             self.assertNotIn(needle, text)
+        doc = self.doc()
+        agents = doc["workspaces"][0]["agents"]
+        self.assertEqual(agents[0]["cwd"], "/home/u/Projects/tendril")
+        self.assertEqual(agents[0]["cwd_source"], "pane")
+        self.assertEqual(agents[1]["cwd"], "/home/u/claude-project")
+        self.assertEqual(agents[1]["cwd_source"], "pane")
+        self.assertIn("session_cwd", doc["capabilities"])
 
     def test_workspaces_in_selector_order(self):
         self.assertEqual(self.main(["snapshot"]), 0)
@@ -420,14 +435,19 @@ class OptionalSections(unittest.TestCase):
     (section_dict | None, capability_string). Absence, failure or an empty
     section omits BOTH the section and the capability."""
 
-    def call(self, cap="absent", sched="absent", health="absent"):
+    def call(self, cap="absent", sched="absent", health="absent",
+            usage="absent"):
         # NOTE: sibling modules may be importable depending on ambient
         # sys.path (other test files insert REPO/bin), so every case pins
-        # ALL module slots explicitly: None makes `import` raise.
+        # ALL module slots explicitly: None makes `import` raise. Every
+        # hook must be pinned — an unpinned slot would read the REAL host
+        # cache/HOME and make these tests non-hermetic (usage added in
+        # v0.3.1 alongside capacity/schedule/health).
         mods = {}
         for key, val in (("tendril_capacity", cap), ("tendril_schedule",
                                                      sched),
-                         ("tendril_health", health)):
+                         ("tendril_health", health),
+                         ("tendril_usage", usage)):
             if val == "absent" or val is None:
                 mods[key] = None            # `import` raises ImportError
             else:
@@ -457,7 +477,8 @@ class OptionalSections(unittest.TestCase):
                 "harness": "pi", "source": "active_sessions"}
         with mock.patch.dict(sys.modules, {
                 "tendril_capacity": _fake_module("tendril_capacity", capacity),
-                "tendril_schedule": None, "tendril_health": None}):
+                "tendril_schedule": None, "tendril_health": None,
+                "tendril_usage": None}):
             extra, caps = ra._optional_sections(provider_hints=[hint])
         self.assertEqual(seen, [hint])
         self.assertEqual(caps, ["capacity"])
@@ -492,6 +513,9 @@ class OptionalSections(unittest.TestCase):
                "capacity")
         sched = ({"available": True, "tasks": []}, "schedule")
         health = ({"available": True}, "health")
+        usage = ({"v": 1, "window_days": 30, "generated_at": 7,
+                  "tokens": {"in": 1, "out": 2, "cw": 0, "cr": 0}},
+                 "usage_attribution")
 
         def fake_run(args, timeout=6):
             if args[1:] == ["api", "snapshot"]:
@@ -504,7 +528,9 @@ class OptionalSections(unittest.TestCase):
                 "tendril_schedule": _fake_module("tendril_schedule",
                                                  lambda snap=None: sched),
                 "tendril_health": _fake_module("tendril_health",
-                                               lambda: health)}), \
+                                               lambda: health),
+                "tendril_usage": _fake_module("tendril_usage",
+                                              lambda snap=None: usage)}), \
              mock.patch.object(ra, "HERDR", "herdr"), \
              mock.patch.object(ra, "HOST_LABEL", "testhost"), \
              mock.patch.object(ra, "run", fake_run):
@@ -513,10 +539,55 @@ class OptionalSections(unittest.TestCase):
         self.assertEqual(doc["capacity"]["generated_at"], 7)
         self.assertEqual(doc["schedule"], {"available": True, "tasks": []})
         self.assertEqual(doc["health"], {"available": True})
+        self.assertEqual(doc["usage"]["tokens"],
+                         {"in": 1, "out": 2, "cw": 0, "cr": 0})
         self.assertEqual(doc["capabilities"],
-                         ["subagents", "etag", "capacity", "schedule",
-                          "health", "titles"])
+                         # both sides: session_cwd (cwd pair present) AND
+                         # usage_attribution (the usage section attached);
+                         # order follows the merged assembler: base,
+                         # session_cwd, optional sections, titles last
+                         ["subagents", "etag", "session_cwd", "capacity",
+                          "schedule", "health", "usage_attribution",
+                          "titles"])
         self.assertLessEqual(ra._doc_bytes(doc), ra._SNAPSHOT_MAX_BYTES)
+
+    def test_capacity_refresh_token_is_last_and_only_when_supported(self):
+        def fake_run(args, timeout=6):
+            if args[1:] == ["api", "snapshot"]:
+                return 0, json.dumps(SNAPSHOT), ""
+            return 0, "status: running\n", ""
+
+        def section(budget_s=1.0, discovered=None):
+            return {"generated_at": 1, "providers": []}, "capacity"
+
+        for supported in (True, False):
+            mod = _fake_module("tendril_capacity", section)
+            if supported:
+                mod.refresh_section = lambda: {}
+            with mock.patch.dict(sys.modules, {
+                    "tendril_capacity": mod, "tendril_schedule": None,
+                    "tendril_health": None, "tendril_usage": None}), \
+                 mock.patch.object(ra, "HERDR", "herdr"), \
+                 mock.patch.object(ra, "HOST_LABEL", "testhost"), \
+                 mock.patch.object(ra, "run", fake_run):
+                doc, _ = ra._snapshot_doc()
+            caps = doc["capabilities"]
+            self.assertEqual("capacity_refresh" in caps, supported)
+            if supported:
+                self.assertEqual(caps[-2:], ["titles", "capacity_refresh"])
+
+    def test_failed_refresh_is_an_error_not_an_empty_provider_list(self):
+        def boom():
+            raise RuntimeError("boom")
+        mod = _fake_module("tendril_capacity", boom)
+        mod.refresh_section = boom
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"tendril_capacity": mod}), \
+             mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = ra._capacity_cmd(["--refresh", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("refresh failed", err.getvalue())
 
     def test_hook_failure_omits_the_section_from_the_doc(self):
         def boom(budget_s=1.0, discovered=None):
@@ -530,7 +601,8 @@ class OptionalSections(unittest.TestCase):
         with mock.patch.dict(sys.modules, {
                 "tendril_capacity": _fake_module("tendril_capacity", boom),
                 "tendril_schedule": None,
-                "tendril_health": None}), \
+                "tendril_health": None,
+                "tendril_usage": None}), \
              mock.patch.object(ra, "HERDR", "herdr"), \
              mock.patch.object(ra, "HOST_LABEL", "testhost"), \
              mock.patch.object(ra, "run", fake_run):
@@ -539,7 +611,7 @@ class OptionalSections(unittest.TestCase):
         self.assertNotIn("capacity", doc)
         self.assertNotIn("schedule", doc)
         self.assertNotIn("health", doc)
-        self.assertEqual(doc["capabilities"], ["subagents", "etag", "titles"])
+        self.assertEqual(doc["capabilities"], ["subagents", "etag", "session_cwd", "titles"])
 
 
 if __name__ == "__main__":

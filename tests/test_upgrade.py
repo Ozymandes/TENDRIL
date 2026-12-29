@@ -690,7 +690,9 @@ class FullUpgradeSystemd(UpgradeEnv):
     and we deliberately do not shadow it with a stub here)."""
 
     def setUp(self):
-        if shutil.which("launchctl"):
+        # by its place, not by PATH: the suite's own PATH hides it, the
+        # installer under test still finds it
+        if shutil.which("launchctl") or os.path.exists("/bin/launchctl"):
             self.skipTest("real launchctl present; launchd would be selected")
         super().setUp()
         self.stub_linux_service()

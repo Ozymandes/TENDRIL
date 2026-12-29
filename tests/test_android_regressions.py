@@ -262,7 +262,8 @@ class PhoneGeometry(unittest.TestCase):
 
     def test_no_color_never_drops_paths_for_a_mark_it_cannot_show(self):
         self.mod.COLOR = False
-        out = tm.frame(self.mod, 48, 22, 7)
+        # +1 row: the H Help hint costs the footer one phone-width line.
+        out = tm.frame(self.mod, 48, 23, 7)
         self.assertIn("project-0", out)
         self.assertFalse(self.brand(out))
 

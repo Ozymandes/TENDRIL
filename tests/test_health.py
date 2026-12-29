@@ -720,7 +720,7 @@ class RestartTests(Base):
         self.api_true = lambda: True
 
     def verb(self, verb, states, starter=None, stopper=None, api=None,
-             probe=None, client_version=None):
+             probe=None, client_version=None, gate=None):
         started, stop_calls = [], []
 
         def default_starter():
@@ -745,7 +745,8 @@ class RestartTests(Base):
                              starter=starter, stopper=stopper,
                              epoch=self.clock.epoch, mono=self.clock.mono,
                              sleep=self.clock.sleep,
-                             client_version=client_version), started, stop_calls
+                             client_version=client_version,
+                             gate=gate), started, stop_calls
 
     def test_restart_success_is_verified(self):
         doc, started, _ = self.verb("restart", ["down", "down", "running"])
@@ -778,34 +779,65 @@ class RestartTests(Base):
         self.assertEqual(doc, {"ok": False, "error": th.E_RUNNING})
         self.assertEqual(started, [])
 
-    def test_restart_proceeds_when_running_but_not_answering(self):
-        # status says running but the socket is dead: that is exactly the
-        # crash the verb exists for — no "already running" refusal
+    def test_restart_running_but_not_answering_never_starts(self):
+        # v0.3.1 P0 (director review defect 1): status says running but
+        # the API probe is dead (e.g. a busy server whose probe timed
+        # out under load, restart reachable from the phone) — that is
+        # NOT a down server. Refuse with the stuck diagnostic + fix
+        # hint; NEVER launch a second `herdr server` on top of it.
+        doc, started, _ = self.verb("restart", ["running"], api=lambda: False)
+        self.assertEqual(doc, {"ok": False, "error": th.E_STUCK,
+                               "herdr": {"state": "running"},
+                               "fix": th.E_MISMATCH_FIX})
+        self.assertEqual(started, [],
+                         "starter ran on top of a live server!")
+
+    def test_restart_unknown_never_starts(self):
+        # defect 2: a probe that cannot tell (timeout rc 124, missing
+        # binary rc 127, garbage) may hide a RUNNING server — starter()
+        # runs only on a definitive "down".
         doc, started, _ = self.verb("restart",
-                                    ["running", "down", "running"],
-                                    api=[False, True])
-        self.assertEqual(doc["ok"], True)
-        self.assertEqual(len(started), 1)
+                                    ["unknown"], api=lambda: True)
+        self.assertEqual(doc, {"ok": False, "error": th.E_UNKNOWN,
+                               "herdr": {"state": "unknown"}})
+        self.assertEqual(started, [])
+
+    def test_restart_server_appearing_before_recheck_never_starts(self):
+        # defect 2 (re-check): the server came up between the first
+        # probe and the pre-start re-check — starting would double it.
+        seq = [["down", None, None], ["running", "0.9.9", True]]
+
+        def came_up_midway():
+            return tuple(seq.pop(0) if seq else seq[-1])
+        doc, started, _ = self.verb("restart", [], probe=came_up_midway,
+                                    api=lambda: True)
+        self.assertEqual(doc, {"ok": False, "error": th.E_RUNNING,
+                               "herdr": {"state": "running"}})
+        self.assertEqual(started, [])
 
     def test_restart_records_ownership_on_success(self):
-        doc, started, _ = self.verb("restart", ["down", "running"])
+        doc, started, _ = self.verb("restart", ["down", "down", "running"])
         self.assertEqual(doc["ok"], True)
         self.assertEqual(self.state().get("started_by"), "tendril")
 
     def test_stop_clears_ownership(self):
         th.save_state(self.p["state"], {"started_by": "tendril",
                                         "started_at": 123})
-        doc, _, _ = self.verb("stop", ["running"])
+        doc, _, _ = self.verb("stop", ["running"],
+                              gate=lambda: (True, ""))
         self.assertEqual(doc["ok"], True)
         self.assertNotIn("started_by", self.state())
 
     def test_restart_mismatched_foreign_server_is_refused(self):
-        # §7.4: running server speaks another protocol and TENDRIL did not
-        # start it — never touch it, never start a second one.
+        # v0.3.1 P0 invariant: a running server this client cannot drive
+        # is NEVER stopped — refusal + state + human instruction.
         doc, started, stopped = self.verb(
             "restart", [],
             probe=lambda: ("running", "0.8.2", False))
-        self.assertEqual(doc, {"ok": False, "error": th.E_MISMATCH})
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error"], th.E_MISMATCH)
+        self.assertEqual(doc["herdr"], {"state": "running"})
+        self.assertEqual(doc["fix"], th.E_MISMATCH_FIX)
         self.assertEqual(started, [])
         self.assertEqual(stopped, [])
 
@@ -814,27 +846,28 @@ class RestartTests(Base):
         doc, started, stopped = self.verb(
             "restart", [], client_version="0.9.3",
             probe=lambda: ("running", "0.8.2", None))
-        self.assertEqual(doc, {"ok": False, "error": th.E_MISMATCH})
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error"], th.E_MISMATCH)
         self.assertEqual(started, [])
         self.assertEqual(stopped, [])
 
-    def test_restart_mismatched_tendril_owned_server_is_stopped_first(self):
+    def test_restart_mismatched_owned_marker_is_never_stopped(self):
+        # THE INCIDENT: a stale started_by=tendril marker used to turn
+        # the ownership check into a kill authorization. Invariant now:
+        # the marker authorizes nothing — refusal, no stop, no start.
         th.save_state(self.p["state"], {"started_by": "tendril",
                                         "started_at": 123})
-        seq = [("running", "0.8.2", False),   # pre-check: mismatched
-               ("running", "0.8.2", False),   # stop verification: still up
-               ("down", None, None),          # stop verification: gone
-               ("down", None, None),          # verify: not yet
-               ("running", "0.9.3", True)]    # verify: right server, up
-        doc, started, stopped = self.verb("restart", [], probe=lambda:
-                                          seq.pop(0) if seq else
-                                          ("running", "0.9.3", True))
-        self.assertEqual(doc, {"ok": True, "herdr": {"state": "running"}})
-        self.assertEqual(len(stopped), 1)
-        self.assertEqual(len(started), 1)
+        doc, started, stopped = self.verb(
+            "restart", [],
+            probe=lambda: ("running", "0.8.2", False))
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error"], th.E_MISMATCH)
+        self.assertEqual(stopped, [])
+        self.assertEqual(started, [])
         self.assertEqual(self.state().get("started_by"), "tendril")
 
-    def test_restart_mismatched_owned_stop_failure_is_refused(self):
+    def test_restart_mismatched_owned_stopper_injection_is_ignored(self):
+        # even an injected stopper is not consulted on the mismatch path
         th.save_state(self.p["state"], {"started_by": "tendril",
                                         "started_at": 123})
         stops = []
@@ -845,26 +878,20 @@ class RestartTests(Base):
         doc, started, _ = self.verb(
             "restart", [], stopper=failing_stopper,
             probe=lambda: ("running", "0.8.2", False))
-        self.assertEqual(doc, {"ok": False, "error": th.E_STOP})
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error"], th.E_MISMATCH)
         self.assertEqual(started, [])
-        self.assertEqual(len(stops), 1)
-
-    def test_restart_mismatched_stop_that_never_lands_is_refused(self):
-        # the stop "succeeded" but the server never went away: refuse
-        # rather than start a second server on top of it
-        th.save_state(self.p["state"], {"started_by": "tendril",
-                                        "started_at": 123})
-        doc, started, stopped = self.verb(
-            "restart", [],
-            probe=lambda: ("running", "0.8.2", False))
-        self.assertEqual(doc, {"ok": False, "error": th.E_MISMATCH})
-        self.assertEqual(started, [])
+        self.assertEqual(stops, [], "stopper ran on the mismatch path!")
 
     def test_start_refused_on_mismatched_foreign_server(self):
-        doc, started, _ = self.verb(
+        doc, started, stopped = self.verb(
             "start", [], probe=lambda: ("running", "0.8.2", False))
-        self.assertEqual(doc, {"ok": False, "error": th.E_MISMATCH})
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error"], th.E_MISMATCH)
+        self.assertEqual(doc["herdr"], {"state": "running"})
+        self.assertEqual(doc["fix"], th.E_MISMATCH_FIX)
         self.assertEqual(started, [])
+        self.assertEqual(stopped, [])
 
     def test_restart_verification_rejects_wrong_version_server(self):
         # the started binary must verify as THE recorded client version:
@@ -874,8 +901,8 @@ class RestartTests(Base):
 
         def probe():
             n["i"] += 1
-            if n["i"] == 1:                   # pre-check: nothing running
-                return "down", None, None
+            if n["i"] <= 2:                   # pre-check AND re-check:
+                return "down", None, None    # nothing running yet
             return "running", "0.8.2", True   # a WRONG-version server
         doc, started, _ = self.verb("restart", [], client_version="0.9.3",
                                     probe=probe, api=lambda: True)
@@ -913,7 +940,7 @@ class RestartTests(Base):
         self.assertEqual(started, [])                    # nothing re-started
         # after the window a new attempt goes through
         self.clock.t += 31
-        doc, started, _ = self.verb("restart", ["down", "running"])
+        doc, started, _ = self.verb("restart", ["down", "down", "running"])
         self.assertEqual(doc["ok"], True)
         self.assertEqual(len(started), 1)
 
@@ -923,7 +950,8 @@ class RestartTests(Base):
         def stopper():
             order.append(("stopper", os.path.isfile(self.p["guard"])))
             return True
-        doc, _, _ = self.verb("stop", ["running"], stopper=stopper)
+        doc, _, _ = self.verb("stop", ["running"], stopper=stopper,
+                              gate=lambda: (True, ""))
         self.assertEqual(doc, {"ok": True, "herdr": {"state": "stopped"}})
         # guard existed BEFORE the stopper ran (§6.1 ordering)
         self.assertEqual(order, [("stopper", True)])
@@ -931,13 +959,24 @@ class RestartTests(Base):
 
     def test_stop_keeps_guard_even_when_stop_fails(self):
         doc, _, _ = self.verb("stop", ["running"],
-                              stopper=lambda: False)
+                              stopper=lambda: False,
+                              gate=lambda: (True, ""))
         self.assertEqual(doc, {"ok": False, "error": th.E_STOP})
         self.assertTrue(os.path.isfile(self.p["guard"]))
 
+    def test_stop_without_a_passing_gate_never_stops(self):
+        # v0.3.1 P0: the gate runs FIRST — no guard write, no stopper call
+        doc, _, stopped = self.verb("stop", ["running"],
+                                    gate=lambda: (False, "invoked over SSH"))
+        self.assertFalse(doc["ok"])
+        self.assertIn("invoked over SSH", doc["error"])
+        self.assertIn(th.STOP_CONFIRM_FLAG, doc["error"])
+        self.assertEqual(stopped, [])
+        self.assertFalse(os.path.isfile(self.p["guard"]))
+
     def test_start_clears_guard_then_starts_and_verifies(self):
         self.touch("guard")
-        doc, started, _ = self.verb("start", ["down", "running"])
+        doc, started, _ = self.verb("start", ["down", "down", "running"])
         self.assertEqual(doc, {"ok": True, "herdr": {"state": "running"}})
         self.assertEqual(len(started), 1)
         self.assertFalse(os.path.isfile(self.p["guard"]))
@@ -953,9 +992,35 @@ class RestartTests(Base):
         # a stop/start cycle inside the window is the host user's explicit
         # recovery: the 30 s lock applies to restart only (§6.1)
         th._atomic_write(self.p["stamp"], b"%d" % int(NOW))
-        doc, started, _ = self.verb("start", ["down", "running"])
+        doc, started, _ = self.verb("start", ["down", "down", "running"])
         self.assertEqual(doc["ok"], True)
         self.assertEqual(len(started), 1)
+
+    def test_start_running_but_not_answering_is_ok_false(self):
+        # defect 1: start's ok:True is only for compatible AND answering;
+        # a live-but-dead server gets the stuck refusal, never a starter
+        doc, started, _ = self.verb("start", ["running"], api=lambda: False)
+        self.assertEqual(doc, {"ok": False, "error": th.E_STUCK,
+                               "herdr": {"state": "running"},
+                               "fix": th.E_MISMATCH_FIX})
+        self.assertEqual(started, [])
+
+    def test_start_unknown_never_starts(self):
+        doc, started, _ = self.verb("start", ["unknown"], api=lambda: True)
+        self.assertEqual(doc, {"ok": False, "error": th.E_UNKNOWN,
+                               "herdr": {"state": "unknown"}})
+        self.assertEqual(started, [])
+
+    def test_start_server_appearing_before_recheck_never_starts(self):
+        seq = [["down", None, None], ["unknown", None, None]]
+
+        def went_unclear_midway():
+            return tuple(seq.pop(0) if seq else seq[-1])
+        doc, started, _ = self.verb("start", [], probe=went_unclear_midway,
+                                    api=lambda: True)
+        self.assertEqual(doc, {"ok": False, "error": th.E_UNKNOWN,
+                               "herdr": {"state": "unknown"}})
+        self.assertEqual(started, [])
 
 
 # ------------------------------------------------------- starter argv
@@ -977,10 +1042,14 @@ class StarterTests(Base):
         self.assertRegex(argv[3], r"^tendril-herdr-[0-9a-f]{8}$")
         self.assertEqual(argv[4:], ["--collect", "/fake/herdr", "server"])
 
-    def test_falls_back_to_detached_child_when_unit_refused(self):
+    def test_systemd_run_failing_never_popen_starts(self):
+        # v0.3.1 P0 (director review defect 3): systemd-run exists but
+        # refuses — popen-starting on top of the maybe-started unit
+        # could launch TWO servers. Honest (False, E_START) instead; the
+        # detached child runs only when systemd-run does not exist.
         spawned = []
 
-        class FakePopen:
+        class RecordingPopen:
             def __call__(self, args, **kw):
                 spawned.append((args, kw))
                 return object()
@@ -989,14 +1058,11 @@ class StarterTests(Base):
             return 1, "", "unit exists"          # systemd-run refuses
         starter = th.make_starter("/fake/herdr", run=run,
                                   which=lambda n: n == "systemd-run",
-                                  popen=FakePopen())
+                                  popen=RecordingPopen())
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/1"}):
-            ok, _ = starter()
-        self.assertTrue(ok)
-        args, kw = spawned[0]
-        self.assertEqual(args, ["/fake/herdr", "server"])
-        self.assertTrue(kw.get("start_new_session"))
-        self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+            ok, phrase = starter()
+        self.assertEqual((ok, phrase), (False, th.E_START))
+        self.assertEqual(spawned, [], "popen ran past a failed systemd-run!")
 
     def test_detached_child_when_no_systemd(self):
         spawned = []
@@ -1016,11 +1082,18 @@ class StarterTests(Base):
         starter = th.make_starter(None, which=lambda n: False)
         self.assertEqual(starter(), (False, th.E_NOHERDR))
 
-    def test_stopper_argv(self):
+    def test_stopper_argv_only_when_confirmed(self):
         calls = []
-        stopper = th.make_stopper("/fake/herdr",
-                                  run=lambda a, t: (calls.append(a), 0, "", "")[1:])
-        self.assertTrue(stopper())
+        stopper = th.make_stopper(
+            "/fake/herdr",
+            run=lambda a, t: (calls.append(a), 0, "", "")[1:])
+        self.assertFalse(stopper())               # default: refuses
+        self.assertEqual(calls, [])
+        armed = th.make_stopper(
+            "/fake/herdr",
+            run=lambda a, t: (calls.append(a), 0, "", "")[1:],
+            confirmed=True)
+        self.assertTrue(armed())
         self.assertEqual(calls, [["/fake/herdr", "server", "stop"]])
 
 
@@ -1342,11 +1415,15 @@ class CliTests(Base):
             f.write(FAKE_NOTIFY)
         os.chmod(os.path.join(self.bindir, "herdr-notify"), 0o755)
         # systemd-run exists on real Linux hosts; the CLI tests must never
-        # reach the LIVE user manager, so the fake PATH carries a stub that
-        # refuses — the starter then takes the detached-Popen fallback,
-        # which inherits this process env (the fake's state file variable).
+        # reach the LIVE user manager, so the fake PATH carries a stub
+        # that emulates a successful transient-unit start of the fake
+        # daemon. (v0.3.1 P0: make_starter no longer popen-fallbacks past
+        # a present systemd-run — a refusing stub would end every CLI
+        # start in E_START.)
         with open(os.path.join(self.bindir, "systemd-run"), "w") as f:
-            f.write("#!/bin/sh\necho 'systemd-run: no user bus' >&2\nexit 1\n")
+            f.write("#!/bin/sh\n"
+                    "if [ -n \"$HERDR_FAKE_NOSTART\" ]; then exit 0; fi\n"
+                    "echo 1 > \"$HERDR_FAKE_STATE\"\nexit 0\n")
         os.chmod(os.path.join(self.bindir, "systemd-run"), 0o755)
         self.notify_record = os.path.join(self.home, "notify-record")
         self.notify_env = os.path.join(self.home, "notify.env")
@@ -1360,6 +1437,7 @@ class CliTests(Base):
         self.env.update({"HOME": self.home,
                          "XDG_STATE_HOME": os.path.join(self.home, ".local",
                                                         "state"),
+                         "XDG_RUNTIME_DIR": os.path.join(self.home, "run"),
                          "PATH": self.bindir + ":" + self.env["PATH"],
                          "HERDR_FAKE_STATE": self.fake_state,
                          "FAKE_NOTIFY_ENV": self.notify_env,
@@ -1459,13 +1537,24 @@ class CliTests(Base):
         self.assertTrue(json.loads(r.stdout.strip())["error"]
                         .startswith("Rate limited"))
 
-    def test_herdr_stop_then_restart_refused_then_start(self):
+    def test_herdr_stop_is_gated_then_restart_refused_then_start(self):
         self.set_herdr(True)
+        # v0.3.1 P0: an unconfirmed CLI stop refuses — no guard, no stop,
+        # rc 1
         r = self.cli("herdr", "stop")
-        self.assertEqual(json.loads(r.stdout.strip()),
-                         {"ok": True, "herdr": {"state": "stopped"}})
-        self.assertTrue(os.path.isfile(self.p["guard"]))
-        self.assertEqual(json.loads(r.stdout.strip())["ok"], True)
+        self.assertEqual(r.returncode, 1)
+        doc = json.loads(r.stdout.strip())
+        self.assertFalse(doc["ok"])
+        self.assertIn("refusing to stop Herdr", doc["error"])
+        self.assertIn(th.STOP_CONFIRM_FLAG, doc["error"])
+        self.assertFalse(os.path.isfile(self.p["guard"]))
+        # the server stayed up
+        self.assertEqual(json.loads(self.cli("health", "--json")
+                                    .stdout.strip())["herdr"]["state"],
+                         "running")
+        # the human's own intentional stop (simulated: the guard file is
+        # what a gated stop leaves behind)
+        th._atomic_write(self.p["guard"], b"intentional stop\n")
         # guardian stays silent about an intentional stop
         r = self.cli("health", "tick")
         self.assertEqual(json.loads(r.stdout.strip())["tick"]["state"],
