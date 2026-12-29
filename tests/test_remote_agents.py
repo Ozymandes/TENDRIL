@@ -645,10 +645,17 @@ class CtrlHomeBridge(unittest.TestCase):
     # ---- real-PTY harness: driver runs _attach_session with our pty slave
 
     def _bridge_session(self, stub_body, through_attach=False):
-        """Start a clean-host driver with stdin/stdout on a fresh pty.
-        Optionally exercise attach()'s real gate, with focus/cache side effects
-        stubbed. Returns (process, master, slave, original termios, tmpdir)."""
+        """Start a driver with stdin/stdout on a fresh pty, on a machine whose
+        Herdr TENDRIL configured. through_attach: a clean host instead, whose
+        Herdr nobody configured, through attach()'s real gate with focus/cache
+        side effects stubbed. Returns (process, master, slave, original
+        termios, tmpdir)."""
         tmp = tempfile.mkdtemp(prefix="tendril-bridge-")
+        if not through_attach:
+            os.makedirs(os.path.join(tmp, ".config", "herdr"))
+            with open(os.path.join(tmp, ".config", "herdr",
+                                   "config.toml"), "w") as f:
+                f.write('[keys]\ndetach = ["prefix+d", "alt+d"]\n')
         stub = os.path.join(tmp, "stub-herdr")
         with open(stub, "w") as f:
             f.write(stub_body)
@@ -669,8 +676,9 @@ class CtrlHomeBridge(unittest.TestCase):
                  if through_attach else "mod._attach_session()\n"))
         master, slave = pty.openpty()
         orig = tty_settings(slave)   # before the driver can go raw
-        env = dict(os.environ)
-        for key in ("TERMUX_VERSION", "TENDRIL_DETACH_BRIDGE", "HERDR_ENV"):
+        env = dict(os.environ, HOME=tmp)
+        for key in ("TERMUX_VERSION", "TENDRIL_DETACH_BRIDGE", "HERDR_ENV",
+                    "XDG_CONFIG_HOME", "HERDR_CONFIG_PATH"):
             env.pop(key, None)
         proc = subprocess.Popen(
             [sys.executable, driver_path], stdin=slave, stdout=slave,
@@ -753,7 +761,10 @@ class CtrlHomeBridge(unittest.TestCase):
         self.assertEqual(proc.wait(10), 0)
 
     def test_clean_host_attach_uses_real_bridge_and_translates_ctrl_home(self):
-        stub = self.ECHO_STUB.replace("buf = b''\n",
+        # repointed: it expected Alt+D (1b64), which a Herdr nobody configured
+        # hands to the agent; its own detach is prefix q, Ctrl+B q
+        stub = self.ECHO_STUB.replace("b'\\x1bd' in buf", "b'\\x02q' in buf")
+        stub = stub.replace("buf = b''\n",
                                       "print('BRIDGE_READY', flush=True)\nbuf = b''\n")
         proc, master, slave, orig, tmp = self._bridge_session(stub, through_attach=True)
         self.addCleanup(self._cleanup, proc, master, slave, tmp)
@@ -761,8 +772,8 @@ class CtrlHomeBridge(unittest.TestCase):
         self.assertIn(b"BRIDGE_READY", ready)
         self.assertIn(b"Ctrl+Home", ready)
         os.write(master, b"\x1b[1;5H")
-        out = self._read_until(master, lambda data: b"1b64" in data)
-        self.assertIn(b"1b64", out)
+        out = self._read_until(master, lambda data: b"0271" in data)
+        self.assertIn(b"0271", out)
         self.assertEqual(proc.wait(10), 0)
         self.assertEqual(tty_settings(slave), orig)
 
