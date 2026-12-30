@@ -2,6 +2,26 @@
 
 All notable changes to TENDRIL are documented here.
 
+## v0.3.4 — Nocturne, the instrument pass (2026-12)
+
+**TENDRIL Link 0.3.4.** The host is the one of 0.3.3 with a new number: nothing
+in it has changed, and a 0.3.3 host needs no update for this app.
+
+- Turning notifications off no longer freezes the app: the quiet stream to the
+  notification server was closed on the main thread, which then waited for the
+  server's next line.
+- Diagnostics: checks that run again say so and say what they found, Details
+  opens into sight, the report carries times and no address, key or topic.
+- Pairing names a fault only in a code that was handed in. Machines carry the
+  name they were given.
+- Schedule: a calendar; the dial sets the time of day only and asks at
+  midnight; On reset and Capacity are one status instrument each.
+- Consumption: tokens by session on one dial, with what no session accounts for
+  shown as that, and a searchable list.
+- Dossier: a session with more than three subagents counts the others by state.
+- Home: one engraving over the whole housing, light that answers reported work
+  and not polling, no squares round lit sessions.
+
 ## v0.3.3 — Nocturne (2026-12)
 
 Host 0.3.3 + **TENDRIL Link 0.3.3**. Everything since v0.2.6: the 0.3.0, 0.3.1
