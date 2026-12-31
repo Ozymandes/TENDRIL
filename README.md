@@ -285,7 +285,7 @@ tendril --pair
 
 Open TENDRIL Link and scan. Android asks once for notifications and once to let TENDRIL Link run commands through Termux.
 
-This installs v0.3.4. Both scripts end in the ordinary `tendril install`, which you can run again at any time to check or repair a machine. On a server with systemd, also run `sudo loginctl enable-linger $USER`, so that the scheduler keeps running after you log out.
+This installs v0.3.5. Both scripts end in the ordinary `tendril install`, which you can run again at any time to check or repair a machine. If one stops half way, run the same command again: what is done stays done. On a server with systemd, also run `sudo loginctl enable-linger $USER`, so that the scheduler keeps running after you log out.
 
 Guides: [step by step](docs/TENDRIL-SETUP-GUIDE.md) · [Android](docs/ANDROID.md) · [servers and containers](docs/HEADLESS.md) · [macOS](docs/MACOS.md) · [iPhone and iPad with Blink](docs/IOS_BLINK.md)
 
@@ -314,7 +314,7 @@ For a server behind a jump host you are authorized to use, the second form reads
 
 ### Updating, and going back
 
-`tendril --upgrade` fast-forwards a clean checkout and leaves your configuration and notification topic as they are. TENDRIL Link learns from its host that a newer build is there and installs it over the old one, with its pairings kept. [Updating and going back](docs/UPGRADE.md).
+`tendril --upgrade` fast-forwards a clean checkout and leaves your configuration and notification topic as they are. TENDRIL Link learns from its host that a newer build is there and installs it over the old one, with its pairings kept. A machine that still runs v0.1 has no `--upgrade`: the setup command above updates it. [Updating and going back](docs/UPGRADE.md).
 
 ## Security
 
