@@ -28,6 +28,14 @@
 
 set -u
 
+# The whole script is one function, called on its last line. Under `curl | sh`
+# the shell reads its script from the same pipe every command started here
+# has as its input: one that reads (pkg, Android's pm and cmd) swallowed the
+# next lines, and setup ended in the middle with "Unterminated quoted string".
+# Now the shell has all of it before anything runs, nothing here can read it,
+# and a download that was cut off changes nothing.
+main() {
+
 REF=${TENDRIL_REF:-main}
 RAW=${TENDRIL_RAW:-https://raw.githubusercontent.com/Ozymandes/TENDRIL/$REF/phone}
 if [ -n "${TENDRIL_LINK_URL:-}" ]; then
@@ -94,9 +102,10 @@ fi
 ok "SSH / Mosh"
 
 # ---------------------------------------------------------------- launchers
-fetch() {   # fetch <url> <dest> - download fully, then replace atomically
+fetch() {   # fetch <url> <dest> [script] - download fully, check, then replace atomically
     _tmp="$2.new.$$"
-    if curl -fsSL --max-time 60 -o "$_tmp" "$1" >>"$LOG" 2>&1 && [ -s "$_tmp" ]; then
+    if curl -fsSL --retry 2 --connect-timeout 20 --max-time "${4:-60}" -o "$_tmp" "$1" >>"$LOG" 2>&1 && [ -s "$_tmp" ] \
+            && { [ "${3:-}" != script ] || sh -n "$_tmp" 2>>"$LOG"; }; then
         mv -f "$_tmp" "$2"
         return 0
     fi
@@ -104,10 +113,11 @@ fetch() {   # fetch <url> <dest> - download fully, then replace atomically
     return 1
 }
 for f in tendril agent termux-url-opener; do
-    fetch "$RAW/$f" "$HOME/bin/$f" || fail "Could not download the launcher ($f)" "See $LOG"
+    # checked before it replaces the one that works
+    fetch "$RAW/$f" "$HOME/bin/$f" script || fail "Could not download the launcher ($f)" \
+        "What was installed before is unchanged. Run this command again. See $LOG"
     chmod 700 "$HOME/bin/$f"
 done
-sh -n "$HOME/bin/tendril" || fail "The downloaded launcher is damaged" "Run this command again."
 grep -qF 'export PATH="$HOME/bin:$PATH"' "$HOME/.bashrc" 2>/dev/null \
     || printf '\nexport PATH="$HOME/bin:$PATH"\n' >> "$HOME/.bashrc"
 ok "Launcher" "tendril · agent"
@@ -312,8 +322,12 @@ if [ -n "$NOW" ] && [ -n "$M_CODE" ] && [ "$NOW" -ge "$M_CODE" ] 2>/dev/null && 
 else
     INSTALLED=0
     APK="$LOGDIR/tendril-link-$M_NAME-$M_CODE.apk"
-    note "downloading TENDRIL Link $M_NAME..."
-    fetch "$LINK_BASE/tendril-link.apk" "$APK" || fail "Could not download TENDRIL Link" "See $LOG"
+    # one that an earlier run finished downloading is not downloaded again
+    if [ "$(sha256sum "$APK" 2>/dev/null | cut -d ' ' -f1)" != "$M_SHA" ]; then
+        note "downloading TENDRIL Link $M_NAME..."
+        fetch "$LINK_BASE/tendril-link.apk" "$APK" apk 600 || fail "Could not download TENDRIL Link" \
+            "Everything before it is done and stays. Run this command again. See $LOG"
+    fi
     GOT_SHA=$(sha256sum "$APK" | cut -d ' ' -f1)
     GOT_SIZE=$(wc -c < "$APK" | tr -d ' ')
     if [ "$GOT_SHA" != "$M_SHA" ] || [ "$GOT_SIZE" != "$M_SIZE" ]; then
@@ -353,3 +367,5 @@ if [ "$INSTALLED" = 1 ]; then
         "$G" "$N" "$G" "$N"
     note "No QR on screen? On the computer run:  tendril --pair"
 fi
+}
+main "$@" </dev/null

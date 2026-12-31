@@ -114,6 +114,7 @@ FIRST_TURNS = 4                         # "hi" first, the task second: turns rea
 CHILD_TASK_CAP = 24                     # the short task label after the role
 
 RESOLVE_BUDGET_S = 1.5                  # whole-snapshot title budget
+RESOLVE_HARD_S = 3.0                    # and for those that have no title yet
 
 SOURCES = ("manual", "herdr", "native", "scheduler", "llm", "instruction",
            "summary", "workspace")
@@ -868,7 +869,7 @@ _LANE_RE = re.compile(
     r"^you are (?:the |an? )?(?:now )?(?:worker |lane |agent )?"
     r"(?P<id>[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\b", re.IGNORECASE)
 _ROLE_RE = re.compile(
-    r"^you are (?:acting as )?(?:the |an? )(?P<role>[A-Za-z][A-Za-z -]{3,60}?)"
+    r"^you are (?:acting as )?(?:the |an? )(?:[A-Za-z-]+, )*(?P<role>[A-Za-z][A-Za-z -]{3,60}?)"
     r"(?=[.,:;(]| who| that| for | of | in | responsible|$)", re.IGNORECASE)
 _DOC_RE = re.compile(r"(?:^|[\s`(])((?:[\w.-]+/)*[\w-]{4,}\.(?:md|txt|json|ya?ml))\b")
 _ASK_LEAD = frozenset("""
@@ -2264,7 +2265,14 @@ def annotate_document(doc, rows, home=None, cache_path=None, now=None):
         shown = (names.get(key) or {}).get("shown") if key else None
         title = source = None
         late = time.monotonic() > deadline
-        if not (late and shown):
+        over = time.monotonic() > deadline + RESOLVE_HARD_S - RESOLVE_BUDGET_S
+        if over and not shown:
+            # a host seen for the first time, with gigabytes of transcripts:
+            # what the cache holds now, the rest with the next poll
+            held = titles.get(key) if key else None
+            if _cache_valid(held, None, key):
+                title, source = held["title"], held["source"]
+        elif not (late and shown):
             try:
                 title, source = resolve_agent(
                     a, label, tasks, titles=titles, home=home, now=now,
