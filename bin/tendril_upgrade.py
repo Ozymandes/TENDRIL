@@ -267,9 +267,11 @@ def check_source(repo, recorded_branch):
                       "remote commit(s) - reconcile manually (the upgrade "
                       "never rebases, resets or forces). To run the public "
                       "release and keep this checkout as it is, install from "
-                      "a second one beside it: TENDRIL_SRC=~/.local/share/"
-                      "tendril/release tendril install (pairings, settings "
-                      "and sessions stay; ./install from %s goes back)"
+                      "a second one beside it: curl -fsSL https://raw."
+                      "githubusercontent.com/Ozymandes/TENDRIL/main/setup.sh "
+                      "| TENDRIL_SRC=~/.local/share/tendril/release sh "
+                      "(pairings, settings and sessions stay; ./install from "
+                      "%s goes back)"
                       % (ahead, behind, repo))
     if ahead:
         raise Refused("%d local commit(s) not in the upstream branch - push "
