@@ -668,6 +668,23 @@ class WideSnapshot(unittest.TestCase):
             print("%4d sessions: %6d B plain, %5d B on the wire, %.2f s, shed %s"
                   % (n, len(json.dumps(got)), len(line), took, got.get("shed", [])))
 
+    def test_the_phones_own_fixture(self):
+        """TENDRIL_WIRE_OUT=<file> writes this host's answer for 256 sessions:
+        the Android tests read it (app/src/test/resources/wire)."""
+        d = self.doc(256)
+        for w in d["workspaces"]:
+            w["label"] = "space " + w["id"][1:]
+            for a in w["agents"]:
+                for c in a["children"]:
+                    c["harness"] = "pi"
+        d.update(generated_at=1_800_020_000, etag="0123456789abcdef",
+                 capabilities=["etag", "titles", "wide"])
+        line = ra._fit_wide(d)
+        self.assertEqual(sum(len(w["agents"]) for w in self.unpack(line)["workspaces"]), 256)
+        if os.environ.get("TENDRIL_WIRE_OUT"):
+            with open(os.environ["TENDRIL_WIRE_OUT"], "w") as f:
+                f.write(line + "\n")
+
     def test_the_verb_packs_answers_unchanged_and_says_what_plain_left_out(self):
         big = self.doc(256)
         with mock.patch.object(ra, "_snapshot_doc", lambda cap=True: (json.loads(json.dumps(big)), 0)):
