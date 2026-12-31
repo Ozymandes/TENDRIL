@@ -1603,8 +1603,32 @@ def _turns_of(key, claude_tx=None, codex_tx=None, home=None):
         return codex_first_instructions(codex_tx, max_turns=FIRST_TURNS)
     if key and os.path.isabs(key) and key.endswith(".jsonl") \
             and _is_regular(key) and _under_home(os.path.realpath(key), home):
+        _drop_first_prompt(key, home)
         return first_instructions(key, max_turns=FIRST_TURNS)
+    if key and os.path.isabs(key) and key.endswith(".jsonl"):
+        return _first_prompts(key, home)
     return []
+
+
+def _first_prompt_file(key, home=None):
+    return os.path.join(
+        home or HOME, ".local", "state", "tendril", "first-prompts",
+        hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:32] + ".json")
+
+
+def _first_prompts(key, home=None):
+    """What the courier left of a Pi session that has no file yet: Pi writes
+    it with the first answer, minutes after the prompt sometimes."""
+    turns = _load_json(_first_prompt_file(key, home)).get("turns")
+    return [t[:INSTRUCTION_CAP] for t in turns
+            if isinstance(t, str)][:FIRST_TURNS] if isinstance(turns, list) else []
+
+
+def _drop_first_prompt(key, home=None):
+    try:
+        os.unlink(_first_prompt_file(key, home))
+    except OSError:
+        pass
 
 
 def first_instructions(path, max_turns=3, window=SCAN_MAX):

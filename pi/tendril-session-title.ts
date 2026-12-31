@@ -20,10 +20,12 @@
 // written into the session itself.
 //
 // A manual rename replaces the session's current name (the human renamed
-// it); a scheduled title only fills a session that has no name yet. It
+// it); a scheduled title only fills a session that has no name yet. It also
+// leaves the first prompt for the host while Pi has no file for it yet. It
 // never touches subagent child sessions, and performs no network and no
 // LLM calls.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -121,6 +123,31 @@ export function consumePending(paneId, nowSec) {
 }
 
 // ---------------------------------------------------------------------------
+// Pi writes a session's file with its first answer, not with its prompt. Until
+// then the host sees a session and nothing in it. The prompt's beginning is
+// left beside the host's own title state (0600, this machine only) so that it
+// can be named at once; the host removes it when the session's file is there.
+
+const PROMPT_CAP = 4000;
+
+export function leavePrompt(file, prompt) {
+	if (!file || typeof prompt !== "string" || !prompt.trim() || fs.existsSync(file)) return false;
+	const dir = path.join(os.homedir(), ".local", "state", "tendril", "first-prompts");
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const to = path.join(dir, createHash("sha256").update(file).digest("hex").slice(0, 32) + ".json");
+	let turns = [];
+	try {
+		turns = JSON.parse(fs.readFileSync(to, "utf8")).turns.slice(0, 3);
+	} catch {
+		// the first one
+	}
+	const tmp = `${to}.tmp.${process.pid}`;
+	fs.writeFileSync(tmp, JSON.stringify({ turns: [...turns, prompt.slice(0, PROMPT_CAP)] }), { mode: 0o600 });
+	fs.renameSync(tmp, to);
+	return true;
+}
+
+// ---------------------------------------------------------------------------
 
 export default function (pi) {
 	let sessionFile = null;
@@ -167,7 +194,12 @@ export default function (pi) {
 		}
 	});
 
-	pi.on("before_agent_start", async () => {
+	pi.on("before_agent_start", async (event) => {
+		try {
+			if (!isChild()) leavePrompt(sessionFile, event?.prompt);
+		} catch {
+			// never block a turn
+		}
 		try {
 			deliverPending();
 		} catch {

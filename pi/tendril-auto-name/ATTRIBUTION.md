@@ -8,7 +8,7 @@
   `pi-auto-session-name-0.1.1.tgz`, sha256
   `f7cccb573f28377938fa8f8a24ce1397f604b1e26b9bf7c8bb01c7b1c33a15ab`
   (pristine copy + extracted sources kept under `upstream/`).
-- Our pin: version `0.1.1-tendril.1` (see `VERSION`).
+- Our pin: version `0.1.1-tendril.2` (see `VERSION`).
 
 ## What we changed (the full adaptation diff)
 
@@ -56,3 +56,10 @@ confirmed regeneration), and the `/auto-name` command.
   our name/version; NOT installed (the installed directory intentionally
   uses only the documented `index.ts` discovery form, so no manifest/
   entry double-discovery question can arise).
+
+## v0.3.5 (`0.1.1-tendril.2`)
+
+Adaptations 3 to 5, marked in `index.ts` and `title.ts`, and one new file, `recovery.ts`: the first prompt that holds a
+task starts the request instead of the end of the turn; a failure is retried 30 s, 2 min, 10 min, 30 min and 2 h later;
+a rate limit is held once for the whole host (`~/.local/state/tendril/naming-hold.json`) until the provider says it
+ends; names are 2 to 5 words and at most 40 characters; subagents are not named.

@@ -667,7 +667,7 @@ class VerbLifecycle(unittest.TestCase):
         self.assertEqual(cfg["provider"], "zai")
         self.assertEqual(cfg["model"], "glm-5.3-flash")
         self.assertTrue(cfg["automatic"])
-        self.assertEqual(cfg["maxTitleChars"], 48)
+        self.assertEqual(cfg["maxTitleChars"], 40)
         self.assertEqual(cfg["cooldownMs"], 300000)
         stamp = nm.read_stamp(self.home)
         self.assertTrue(stamp.get("config_created"))

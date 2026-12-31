@@ -1388,6 +1388,22 @@ class Durability(TitlesTestBase):
         self.assertEqual(self.poll([a])[0],
                          [("Rebuild the search index", "instruction")])
 
+    def test_a_session_pi_has_not_written_yet_is_named_from_its_prompt(self):
+        path = os.path.join(os.path.realpath(self.home), "s", "new.jsonl")
+        a = self.agent(path)
+        self.assertEqual(self.poll([a])[0][0][1], "workspace")
+        left = tt._first_prompt_file(path, self.home)
+        os.makedirs(os.path.dirname(left), exist_ok=True)
+        with open(left, "w") as f:
+            json.dump({"turns": ["Rebuild the search index"]}, f)
+        want = [("Rebuild the search index", "instruction")]
+        self.assertEqual(self.poll([a])[0], want)
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "session", "id": "x", "timestamp":
+                                "2026-10-01T00:00:00.000Z"}) + "\n")
+        self.assertEqual(self.poll([a])[0], want)
+
     def test_evidence_in_other_shapes(self):
         for text, want in (
                 ("# TENDRIL LINK — P0 CONNECTIVITY RECOVERY", "Connectivity recovery"),

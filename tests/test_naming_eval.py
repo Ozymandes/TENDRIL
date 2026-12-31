@@ -91,9 +91,10 @@ FIXTURES = {
             {"role": "assistant", "text": "Version bumped."},
         ],
     },
-    "thin": {                               # user message only → NO naming
+    "thin": {                               # nothing to name yet → NO naming
         "entries": [
-            {"role": "user", "text": "Rewrite the pairing bloom timings"},
+            {"role": "user", "text": "hello"},
+            {"role": "assistant", "text": "Hello! What shall we do?"},
         ],
     },
     "outage": {
@@ -115,7 +116,9 @@ SCENARIOS = [
     # short task
     {"name": "short", "config": _cfg(), "entries": FIXTURES["short"]["entries"],
      "steps": [{"type": "settle", "respond": "ok:Version Bump"}]},
-    # thin evidence: no assistant message → no naming at all
+    # thin evidence: a greeting and its answer → no naming at all.
+    # Repointed (v0.3.5): this pinned that a task without an answer yet is
+    # no evidence, which left every session unnamed for its whole first turn
     {"name": "thin", "config": _cfg(), "entries": FIXTURES["thin"]["entries"],
      "steps": [{"type": "settle", "respond": "ok:Must Not Appear"}]},
     # manually named: never renamed
@@ -164,6 +167,40 @@ SCENARIOS = [
      "steps": [{"type": "settleAsync", "respond": "ok:Must Not Appear"},
                {"type": "rename", "name": "Typed In Pi"},
                {"type": "awaitSettle"}]},
+    # v0.3.5: the prompt itself starts the request; the settle asks nothing more
+    {"name": "first-prompt", "config": _cfg(), "entries": [],
+     "steps": [{"type": "prompt", "text": "Rewrite the pairing bloom timings",
+                "respond": "ok:Pairing Bloom Timings"},
+               {"type": "settle", "respond": "ok:Must Not Appear"}]},
+    {"name": "greeting-then-task", "config": _cfg(), "entries": [],
+     "steps": [{"type": "prompt", "text": "hi", "respond": "ok:Must Not Appear"},
+               {"type": "prompt", "text": "Audit the capacity adapter math",
+                "respond": "ok:Capacity Adapter Audit"}]},
+    {"name": "resumed", "config": _cfg(), "resumed": "ok:Pairing Bloom Timings",
+     "entries": FIXTURES["active"]["entries"], "steps": []},
+    {"name": "child", "config": _cfg(), "child": True,
+     "entries": FIXTURES["active"]["entries"],
+     "steps": [{"type": "settle", "respond": "ok:Must Not Appear"}]},
+    {"name": "retry", "config": _cfg(), "entries": [],
+     "steps": [{"type": "prompt", "text": "Audit the capacity adapter math",
+                "respond": "error:503 upstream outage"},
+               {"type": "timer", "respond": "error:503 upstream outage"},
+               {"type": "timer", "respond": "ok:Capacity Adapter Audit"}]},
+    {"name": "retry-is-bounded", "config": _cfg(), "entries": [],
+     "steps": [{"type": "prompt", "text": "Audit the capacity adapter math",
+                "respond": "error:503 upstream outage"}]
+     + [{"type": "timer", "respond": "error:503 upstream outage"}] * 9},
+    {"name": "limit", "config": _cfg(), "entries": [],
+     "steps": [{"type": "prompt", "text": "Audit the capacity adapter math",
+                "respond": "error:429 Usage limit reached. Retry after 7200 seconds"}]},
+    # another session of the same host, while the limit stands: it does not ask
+    {"name": "limit-other-session", "config": _cfg(), "entries": [], "sameHost": True,
+     "steps": [{"type": "prompt", "text": "Rebuild the search index",
+                "respond": "ok:Must Not Appear"},
+               {"type": "timer", "respond": "ok:Search Index Rebuild"}]},
+    {"name": "generic-answer", "config": _cfg(), "entries": [],
+     "steps": [{"type": "prompt", "text": "Audit the capacity adapter math",
+                "respond": "ok:New Coding Session"}]},
 ]
 
 # a second copy of "outage" proves the cooldown skip purely by fingerprint
@@ -220,6 +257,40 @@ class ExtensionScenarios(unittest.TestCase):
         self.assertEqual(r["llmCalls"], 0)
         self.assertIsNone(r["marker"])
 
+    def test_the_first_prompt_names_the_session_beside_its_turn(self):
+        r = self._get("first-prompt")
+        self.assertEqual((r["name"], r["llmCalls"], r["clock"]),
+                         ("Pairing Bloom Timings", 1, 0))
+        r = self._get("greeting-then-task")
+        self.assertEqual((r["name"], r["llmCalls"]), ("Capacity Adapter Audit", 1))
+        self.assertEqual(self._get("resumed")["name"], "Pairing Bloom Timings")
+
+    def test_a_subagent_costs_no_request(self):
+        self.assertEqual(self._get("child")["llmCalls"], 0)
+
+    def test_a_failure_is_retried_further_and_further_apart_and_not_for_ever(self):
+        r = self._get("retry")
+        self.assertEqual((r["name"], r["llmCalls"], r["warnings"]),
+                         ("Capacity Adapter Audit", 3, 1))
+        self.assertEqual(r["clock"], 30_000 + 120_000)
+        r = self._get("retry-is-bounded")
+        self.assertIsNone(r["name"])
+        self.assertEqual((r["llmCalls"], r["waits"], r["warnings"]), (6, [], 1))
+        self.assertIn("Next try", r["notifications"][0]["message"])
+
+    def test_a_limit_is_met_once_by_one_session_and_waited_out_by_all(self):
+        r = self._get("limit")
+        self.assertEqual((r["llmCalls"], r["waits"]), (1, [7_200_000]))
+        r = self._get("limit-other-session")
+        self.assertEqual((r["name"], r["llmCalls"]), ("Search Index Rebuild", 1))
+        self.assertGreaterEqual(r["clock"], 7_200_000)
+        self.assertLess(r["clock"], 7_200_000 + 60_000)
+
+    def test_an_answer_that_names_nothing_is_a_failure(self):
+        r = self._get("generic-answer")
+        self.assertIsNone(r["name"])
+        self.assertEqual(r["waits"], [30_000])
+
     def test_manually_named_never_renamed(self):
         r = self._get("manually-named")
         self.assertEqual(r["name"], "My Own Name")
@@ -253,7 +324,7 @@ class ExtensionScenarios(unittest.TestCase):
     def test_cap_bounds_the_name(self):
         r = self._get("cap")
         self.assertIsNotNone(r["name"])
-        self.assertLessEqual(len(r["name"]), 48)
+        self.assertLessEqual(len(r["name"]), 40)  # though the config says 48
         self.assertFalse(r["name"].endswith(" "))
 
     def test_disabled_by_default(self):

@@ -55,7 +55,7 @@ import time
 
 HOME = os.path.expanduser("~")
 
-VENDORED_VERSION = "0.1.1-tendril.1"
+VENDORED_VERSION = "0.1.1-tendril.2"
 UPSTREAM_NAME = "pi-auto-session-name"
 UPSTREAM_VERSION = "0.1.1"
 UPSTREAM_TARBALL_SHA256 = ("f7cccb573f28377938fa8f8a24ce1397f604b1e26b9b"
@@ -69,7 +69,7 @@ STAMP_NAME = "VERSION"
 # exactly ONE discovery form lands in ~/.pi/agent/extensions/: the
 # documented <dir>/index.ts layout (+ license/attribution). No manifest,
 # no test files, no example config.
-INSTALL_FILES = ("index.ts", "config.ts", "title.ts", "LICENSE",
+INSTALL_FILES = ("index.ts", "config.ts", "title.ts", "recovery.ts", "LICENSE",
                  "ATTRIBUTION.md")
 
 # The inexpensive default candidate, verified against Pi's model registry
@@ -79,14 +79,14 @@ DEFAULT_PROVIDER = "zai"
 DEFAULT_MODEL = "glm-5.3-flash"
 
 # Bounds `enable` writes alongside provider/model (upstream defaults,
-# except maxTitleChars 48 = the TENDRIL wire cap).
+# except maxTitleChars 40: a name, not a sentence).
 ENABLE_BOUNDS = {
     "reasoning": "low",
     "maxTokens": 96,
     "timeoutMs": 30000,
     "maxRetries": 0,
     "cooldownMs": 300000,
-    "maxTitleChars": 48,
+    "maxTitleChars": 40,
 }
 
 # Known THIRD-PARTY automatic naming packages (two naming extensions
@@ -541,6 +541,16 @@ def cmd_status(args, home=None, stdout=sys.stdout):
         print("enabled: %s (provider %s / model %s)"
               % ("yes" if cfg.get("automatic") else "no — automatic:false",
                  cfg.get("provider"), cfg.get("model")), file=stdout)
+    hold = read_hold(home)
+    if hold:
+        print("waiting: %s/%s reports a limit until %s (%s); every unnamed "
+              "session asks again after it, and has a name taken from its "
+              "first instruction until then"
+              % (hold.get("provider"), hold.get("model"),
+                 time.strftime("%Y-%m-%d %H:%M", time.localtime(
+                     hold["until"] / 1000.0)),
+                 " ".join(str(hold.get("reason") or "").split())[:120]),
+              file=stdout)
     collisions = current_collisions(home)
     if collisions:
         for c in collisions:
@@ -549,6 +559,21 @@ def cmd_status(args, home=None, stdout=sys.stdout):
     else:
         print("collisions: none detected", file=stdout)
     return 0
+
+
+def read_hold(home=None, now=None):
+    """The provider limit all sessions of this host wait for, or None."""
+    try:
+        with open(os.path.join(home or HOME, ".local", "state", "tendril",
+                               "naming-hold.json"), "rb") as f:
+            d = json.loads(f.read(65536))
+        now = time.time() if now is None else now
+        if isinstance(d, dict) and isinstance(d.get("until"), (int, float)) \
+                and d["until"] / 1000.0 > now:
+            return d
+    except Exception:
+        pass
+    return None
 
 
 def _read_config(home=None):

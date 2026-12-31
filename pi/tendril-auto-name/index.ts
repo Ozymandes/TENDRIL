@@ -23,15 +23,26 @@
 //   has automatic:true — written by `tendril naming enable` on the host
 //   after an explicit model-registry check. DEFAULT_CONFIG.automatic is
 //   false in our vendored config.ts. /auto-name stays a manual command.
-// Naming still happens inside the Pi process on agent_settled, using
-// Pi's own provider credentials; no keys are stored or handled here.
+//   ADAPTATION 3 (as soon as there is a task, v0.3.5): upstream names on
+//   agent_settled, when the whole first turn is over; that can be hours.
+//   The first prompt with something in it starts the request, beside the
+//   turn and never in its way. A greeting does not: there is nothing to
+//   name yet. agent_settled still names what was resumed or came late.
+//   A subagent's session is never named here: its role is its name.
+//   ADAPTATION 4 (failure, v0.3.5): see recovery.ts.
+//   ADAPTATION 5 (length, v0.3.5): 2 to 5 words, 40 characters, whatever
+//   an older config file says.
+// Naming still happens inside the Pi process, using Pi's own provider
+// credentials; no keys are stored or handled here.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadConfig, modelLabel, type AutoSessionNameConfig } from "./config.ts";
+import { clearHold, isLimit, limitEnds, readHold, RETRY_MS, writeHold } from "./recovery.ts";
 import {
   buildConversationExcerpt,
   buildTitlePrompt,
   excerptFingerprint,
   findTicketId,
+  hasEvidence,
   normalizeTitle,
   prefixTitleWithTicket,
   type ConversationExcerpt,
@@ -40,6 +51,21 @@ import {
 // TENDRIL ADAPTATION 1: same marker customType + shape the TENDRIL
 // courier (pi/tendril-session-title.ts) writes for host-queued names.
 const TITLE_MARKER = "tendril-title";
+const TITLE_CHARS = 40;
+
+function isChildSession(ctx: ExtensionContext): boolean {
+  try {
+    const manager = ctx.sessionManager as unknown as {
+      getHeader?: () => { parentSession?: unknown } | null;
+      getSessionFile?: () => string | undefined;
+    };
+    if (typeof manager.getHeader?.()?.parentSession === "string") return true;
+    const file = manager.getSessionFile?.() ?? "";
+    return file.includes("/forks/") || /\/run-[^/]*\/session\.jsonl$/.test(file);
+  } catch {
+    return false;
+  }
+}
 
 type PiAiCompat = typeof import("@earendil-works/pi-ai/compat");
 let completeSimplePromise: Promise<PiAiCompat> | undefined;
@@ -157,28 +183,71 @@ export default function autoSessionName(pi: ExtensionAPI) {
   const gate = new RequestGate();
   let config: AutoSessionNameConfig | undefined;
   let warned = false;
+  let failures = 0;
+  let notBefore = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let prompt = "";
+
+  const forget = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    failures = 0;
+    notBefore = 0;
+  };
+
+  const later = (ctx: ExtensionContext, at: number): void => {
+    if (timer) clearTimeout(timer);
+    notBefore = at;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void run(ctx, false).catch(() => undefined);
+    }, Math.max(1_000, at - Date.now()));
+    (timer as { unref?: () => void }).unref?.();
+  };
 
   pi.on("session_start", async (_event, ctx) => {
     const loaded = await loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
-    config = loaded.config;
+    config = { ...loaded.config, maxTitleChars: Math.min(loaded.config.maxTitleChars, TITLE_CHARS) };
     warned = false;
+    prompt = "";
+    forget();
     for (const warning of loaded.warnings) console.warn(`[tendril-auto-name] ${warning}`);
+    // one that was resumed without a name has its evidence already
+    void run(ctx, false).catch(() => undefined);
   });
 
   const run = async (ctx: ExtensionContext, force: boolean): Promise<void> => {
     const currentConfig = config;
     if (!currentConfig) return;
-    if (!force && (!currentConfig.automatic || pi.getSessionName())) return;
+    if (!force && (!currentConfig.automatic || pi.getSessionName() || isChildSession(ctx))) return;
+
+    const now = Date.now();
+    if (!force) {
+      if (now < notBefore) return;
+      const hold = readHold(currentConfig.provider, currentConfig.model, now);
+      if (hold) {
+        // every session comes back after the limit, not all in the same second
+        later(ctx, hold.until + Math.floor(Math.random() * 60_000));
+        return;
+      }
+    }
 
     const excerpt = buildConversationExcerpt(ctx.sessionManager, currentConfig);
-    if (!excerpt.hasUserMessage || !excerpt.hasAssistantMessage || !excerpt.text) return;
+    // the prompt that is just being sent may not stand in the session yet
+    if (prompt && !excerpt.hasUserMessage) {
+      excerpt.text = `User: ${prompt.slice(0, currentConfig.maxMessageChars)}${excerpt.text ? `\n${excerpt.text}` : ""}`;
+      excerpt.hasUserMessage = true;
+      excerpt.userText = prompt;
+    }
+    if (!excerpt.hasUserMessage || !excerpt.text) return;
+    if (!force && !hasEvidence(excerpt.userText)) return;
 
-    const controller = gate.begin(excerptFingerprint(excerpt), force, Date.now(), currentConfig.cooldownMs);
+    const controller = gate.begin(excerptFingerprint(excerpt), force || failures > 0, now, currentConfig.cooldownMs);
     if (!controller) return;
 
     try {
       const title = await generateTitle(ctx, currentConfig, excerpt, controller.signal);
-      if (!force && pi.getSessionName()) return;
+      if (controller.signal.aborted || (!force && pi.getSessionName())) return;
 
       pi.setSessionName(title);
       // TENDRIL ADAPTATION 1: provenance for the name we just set —
@@ -186,11 +255,27 @@ export default function autoSessionName(pi: ExtensionAPI) {
       // model-generated, so both are marked source "llm".
       recordProvenance(pi, title);
       warned = false;
+      forget();
+      clearHold();
       if (ctx.hasUI) ctx.ui.notify(`Session named: ${title}`, "info");
     } catch (error: unknown) {
-      if (!controller.signal.aborted && !warned && ctx.hasUI) {
-        const message = error instanceof Error ? error.message : "Unknown error";
-        ctx.ui.notify(`Automatic session naming failed: ${message}`, "warning");
+      if (controller.signal.aborted) return;
+      const message = error instanceof Error ? error.message : "Unknown error";
+      const at = Date.now();
+      let next: number | undefined;
+      if (isLimit(message)) {
+        const until = limitEnds(message, at);
+        writeHold({ provider: currentConfig.provider, model: currentConfig.model, until, reason: message });
+        next = until;
+      } else if (failures < RETRY_MS.length) {
+        next = at + (RETRY_MS[failures] ?? 0);
+      }
+      failures += 1;
+      if (!force && next !== undefined && failures <= RETRY_MS.length) later(ctx, next);
+      else notBefore = at + currentConfig.cooldownMs;
+      if (!warned && ctx.hasUI) {
+        const again = next === undefined ? "" : ` Next try ${new Date(next).toLocaleString()}.`;
+        ctx.ui.notify(`Automatic session naming failed: ${message}.${force ? "" : again}`, "warning");
         warned = true;
       }
     } finally {
@@ -198,16 +283,28 @@ export default function autoSessionName(pi: ExtensionAPI) {
     }
   };
 
+  pi.on("before_agent_start", (event, ctx) => {
+    const text = (event as { prompt?: unknown }).prompt;
+    if (typeof text === "string" && !hasEvidence(prompt)) prompt = text;
+    // beside the turn: not awaited, and nothing of it is returned
+    void run(ctx, false).catch(() => undefined);
+    return undefined;
+  });
+
   pi.on("agent_settled", async (_event, ctx) => {
     await run(ctx, false);
   });
 
   pi.on("session_info_changed", (event) => {
-    if (event.name) gate.shutdown();
+    if (event.name) {
+      gate.shutdown();
+      forget();
+    }
   });
 
   pi.on("session_shutdown", () => {
     gate.shutdown();
+    forget();
   });
 
   pi.registerCommand("auto-name", {
