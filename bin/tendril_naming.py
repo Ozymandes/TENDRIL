@@ -661,7 +661,9 @@ def cmd_migrate(args, home=None, stdout=sys.stdout, stderr=sys.stderr):
               os.path.basename(__file__), file=stderr)
         return 1
     cache_path = args.get("cache_path") or tt.CACHE_FILE
-    titles = tt.load_cache(cache_path)
+    before = tt.load_cache(cache_path)
+    titles = {k: dict(v) if isinstance(v, dict) else v
+              for k, v in before.items()}
     total = served = stamped = 0
     for key, entry in titles.items():
         if not isinstance(entry, dict) or entry.get("source") != "summary":
@@ -673,7 +675,8 @@ def cmd_migrate(args, home=None, stdout=sys.stdout, stderr=sys.stderr):
                 entry["dv"] = 0        # invalid under every deriver version
                 stamped += 1
     if stamped and not args.get("dry"):
-        tt._save_cache(titles, cache_path)
+        tt.merge_cache({k: v for k, v in titles.items()
+                        if v != before.get(k)}, before, cache_path)
     if args.get("dry"):
         print("summary cache entries: %d total, %d served (dry run: "
               "would stamp %d invalid with dv=0; nothing written). "
