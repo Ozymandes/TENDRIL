@@ -531,8 +531,9 @@ class SnapshotCwd(SnapshotCwdBase):
             [self.agent("w1:p1", "w1", cwd="/ok"),
              self.agent("w1:p2", "w1", cwd="/bad\npath")])
         doc, _ = self.doc_for(env)
-        self.assertEqual(doc["capabilities"], ["subagents", "etag",
-                                               "session_cwd"])
+        self.assertIn("session_cwd", doc["capabilities"])
+        self.assertEqual(doc["capabilities"][:3], ["subagents", "etag",
+                                                   "session_cwd"])
 
 
 # ---------- 4. the 64 KB cap sheds cwd before telemetry keys / titles ----------

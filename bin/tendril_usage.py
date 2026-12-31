@@ -212,6 +212,15 @@ def _live_specs(snap, home):
                 hits = []
             rp = os.path.realpath(hits[0]) if hits else None
             fkind = "claude"
+        elif harness == "codex" and kind == "id" \
+                and isinstance(value, str) and _UUID_RE.match(value):
+            # its own rollout file carries the id in its name: without this
+            # a running Codex session never met its own record
+            hits = sorted(glob.glob(os.path.join(
+                glob.escape(home), ".codex", "sessions", "*", "*", "*",
+                "rollout-*-" + value + ".jsonl")))
+            rp = os.path.realpath(hits[0]) if hits else None
+            fkind = "codex"
         if not rp or fkind is None or rp in seen:
             continue
         if not rp.startswith(home.rstrip(os.sep) + os.sep):
@@ -689,10 +698,13 @@ def _finish(per_entry, sess_rows, keyless_n, total, per_day,
 
 # ---------- sub-daily series (v0.3.3) ----------
 SERIES = {"24h": (96, 1), "7d": (168, 4)}    # buckets, 15-min slots per bucket
-SERIES_SESSIONS = 24
+SERIES_SESSIONS = 48                     # largest first, whoever ran them
+SERIES_EACH = 8                          # and at least so many of every provider
+SERIES_LISTED = 64                       # phones before 0.3.5 read this many
 
 
-def _series(entries, window, now, since, stamp=None, behind=False):
+def _series(entries, window, now, since, stamp=None, behind=False,
+            titles=None):
     """The consumption series for one window, from recorded usage only.
 
     rows[]: one per (provider, model) — `model` absent when the source did
@@ -760,13 +772,56 @@ def _series(entries, window, now, since, stamp=None, behind=False):
         for k_in, k_out in (("pane_id", "pane_id"), ("ws", "workspace_id")):
             if stamp and rp in stamp and e.get(k_in):
                 row[k_out] = e[k_in]
-        listed.append((sum(sum(v[:3]) for v in by.values()), row))
+        if titles and rp in titles:
+            row["title"] = titles[rp]
+        listed.append((sum(sum(v[:3]) for v in by.values()), row, by))
     listed.sort(key=lambda t: (-t[0], t[1].get("key") or ""))
-    out["sessions"] = [r for _n, r in listed[:SERIES_SESSIONS]]
-    if len(listed) > SERIES_SESSIONS:
+    # the largest overall, then the largest of whoever is not among them: a
+    # small provider's sessions used to fall off this list whole, and its own
+    # page called every token of them unattributed
+    picked, each = set(range(min(SERIES_SESSIONS, len(listed)))), {}
+    for i, (_n, _r, by) in enumerate(listed):
+        for pid in {p for p, _m in by}:
+            each[pid] = each.get(pid, 0) + 1
+            if each[pid] <= SERIES_EACH and len(picked) < SERIES_LISTED:
+                picked.add(i)
+    out["sessions"] = [listed[i][1] for i in sorted(picked)]
+    rest = [t for i, t in enumerate(listed) if i not in picked]
+    if rest:
+        more = {}
+        for _n, _r, by in rest:
+            for km, v in by.items():
+                m = more.setdefault(km, [0, [0, 0, 0, 0]])
+                m[0] += 1
+                for i in range(4):
+                    m[1][i] += v[i]
         out["sessions_more"] = {
-            "count": len(listed) - SERIES_SESSIONS,
-            "tokens": sum(n for n, _r in listed[SERIES_SESSIONS:])}
+            "count": len(rest), "tokens": sum(t[0] for t in rest),
+            # whose they are, so that a filter can count them
+            "by_model": [dict(named(p, m), count=c, t=v)
+                         for (p, m), (c, v) in sorted(
+                             more.items(), key=lambda kv: (
+                                 -sum(kv[1][1][:3]), kv[0][0], kv[0][1] or ""))]}
+    return out
+
+
+def _titles_for(entries, home=None):
+    """{transcript path: title} from what the host holds for its sessions
+    (tendril_titles): named rows, running or not. Best-effort."""
+    try:
+        import tendril_titles as tt
+        known = tt.known_titles(home)
+    except Exception:
+        return {}
+    out = {}
+    for rp, e in entries.items():
+        if not isinstance(e, dict):
+            continue
+        key = rp
+        if e.get("kind") in ("claude", "codex"):
+            key = os.path.basename(rp)[:-len(".jsonl")][-36:]
+        if key in known:
+            out[rp] = known[key]
     return out
 
 
@@ -785,9 +840,13 @@ def series(window, snap=None, now=None, home=None, cache_path=None):
     since = cache.get("slots_since")
     if not isinstance(since, (int, float)):
         since = now
-    return _series(cache.get("files") or {}, window, now, since,
+    entries = cache.get("files") or {}
+    if live:
+        cap.stamp_live_sessions(cache, live, now)
+    return _series(entries, window, now, since,
                    {rp for rp, _k, _p, _w in live},
-                   behind=bool(cache.get("scan_behind")))
+                   behind=bool(cache.get("scan_behind")),
+                   titles=_titles_for(entries, home))
 
 
 # ---------- fingerprint + persistence ----------
@@ -796,7 +855,7 @@ def _fingerprint(entries, live, now, date):
     transcripts): offsets/sizes/keys/cwd/stamps of the cache entries plus
     this call's live-pane set and the local date. A change rebuilds the
     export; an unchanged fingerprint serves the cached section."""
-    parts = [2, WINDOW_DAYS, TOP_SESSIONS, TOP_PROJECTS, TOP_MODELS, date]
+    parts = [3, WINDOW_DAYS, TOP_SESSIONS, TOP_PROJECTS, TOP_MODELS, date]
     for rp, e in sorted(entries.items()):
         if not isinstance(e, dict):
             continue
@@ -810,6 +869,18 @@ def _fingerprint(entries, live, now, date):
     blob = json.dumps(parts, separators=(",", ":"), sort_keys=True,
                       default=str)
     return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _named(section, entries, home):
+    """The section with each listed session's title. A copy: titles change
+    without the record changing, so they are never part of what is cached."""
+    if not isinstance(section, dict) or not section.get("sessions"):
+        return section
+    by_key = {entries[rp].get("session_key"): t
+              for rp, t in _titles_for(entries, home).items()}
+    return dict(section, sessions=[
+        dict(r, title=by_key[r["key"]]) if r.get("key") in by_key else r
+        for r in section["sessions"]])
 
 
 def snapshot_section(snap=None, now=None, home=None, cache_path=None,
@@ -840,10 +911,11 @@ def snapshot_section(snap=None, now=None, home=None, cache_path=None,
         prev = cache.get("usage")
         if isinstance(prev, dict) and prev.get("fp") == fp \
                 and isinstance(prev.get("section"), dict):
-            return (prev["section"] or None), "usage_attribution"
-        section = _build(entries, live, now)
-        cache["usage"] = {"fp": fp, "date": date, "section": section}
-        cap._save_cache(cache, cache_path)   # atomic, 0600 — same file
-        return (section or None), "usage_attribution"
+            section = prev["section"]
+        else:
+            section = _build(entries, live, now)
+            cache["usage"] = {"fp": fp, "date": date, "section": section}
+            cap._save_cache(cache, cache_path)   # atomic, 0600 — same file
+        return (_named(section, entries, home) or None), "usage_attribution"
     except Exception:
         return None, "usage_attribution"

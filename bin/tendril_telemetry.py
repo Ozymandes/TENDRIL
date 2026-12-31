@@ -1783,13 +1783,36 @@ def for_agents(agents, budget=BUDGET_S, cache_path=None, home=None, now=None):
     hard = deadline + CATCHUP_GRACE_S
     kids_deadline = start + budget * CHILD_BUDGET_FRAC
     cache = _load_cache(cache_path) if os.path.exists(cache_path) else {}
-    out, by_path, touched, keep = [], {}, False, set()
+    by_path, touched, keep = {}, False, set()
+    specs = []
     for a in agents:
+        try:
+            specs.append(_spec(a, home))
+        except Exception:
+            specs.append((None, None))
+    # one budget for all: whoever waited longest is read first, so that with
+    # two hundred sessions everybody's turn comes within a few polls
+    def waited(i):
+        e = cache.get(specs[i][1]) if specs[i][1] else None
+        return e.get("read_at", 0) if isinstance(e, dict) else 0
+    out = [None] * len(agents)
+    for i in sorted(range(len(agents)), key=waited):
+        a = agents[i]
         res = None
         try:
-            harness, path = _spec(a, home)
-            if path is not None and harness in _HANDLERS \
-                    and _mono() <= deadline:
+            harness, path = specs[i]
+            late = _mono() > deadline
+            if late and path is not None and harness in _HANDLERS:
+                # no time for its file in this poll: what was read of it
+                # before still stands. It used to go blank and come back
+                entry = cache.get(path)
+                keep.add(path)
+                if path in by_path:
+                    res = by_path[path]
+                elif isinstance(entry, dict) and entry.get("read_at"):
+                    res = _emit(harness, entry,
+                                str(a.get("agent_status") or ""), now, home)
+            elif path is not None and harness in _HANDLERS:
                 res = by_path.get(path)
                 if res is None:
                     try:
@@ -1829,12 +1852,13 @@ def for_agents(agents, budget=BUDGET_S, cache_path=None, home=None, now=None):
                                     str(a.get("agent_status") or ""), now,
                                     home)
                         by_path[path] = res
+                        entry["read_at"] = round(now, 3)
                         cache[path] = entry
                         touched = True
                         keep.add(path)
         except Exception:
             res = None                        # telemetry must never fail the map
-        out.append(res)
+        out[i] = res
     if touched:
         # drop entries for files that vanished, then cap the cache size
         cache = {p: e for p, e in cache.items()

@@ -4,9 +4,11 @@
 One call to `herdr api snapshot` powers the whole menu. No config files,
 no daemon, no tmux. Built for narrow Android screens (Termux + Mosh/SSH).
 """
+import base64
 import contextlib
 import difflib
 import getpass
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -2113,6 +2115,10 @@ def resolve_token(rows, token):
 
 _LIVE_STATUS = ("working", "blocked", "done", "idle")
 _SNAPSHOT_MAX_BYTES = 64 * 1024     # contract §0: the whole wire document
+# Termux hands an app at most 100 KB of a command's output. A phone that asks
+# for the wide form (v0.3.5) gets the document gzipped inside it: some 1,000
+# sessions whole, where 64 KB of plain JSON began to lose detail at forty.
+_SNAPSHOT_WIDE_CHARS = 92 * 1024
 
 
 def _prompt_ready(status, harness):
@@ -2241,6 +2247,54 @@ def _doc_bytes(doc):
         "utf-8", "replace"))
 
 
+def _pack_doc(doc):
+    """The wide wire line: gzip over the compact document, in base64."""
+    raw = json.dumps(doc, separators=(",", ":")).encode("utf-8", "replace")
+    return json.dumps({"z": 1, "gz": base64.b64encode(
+        gzip.compress(raw, 6, mtime=0)).decode("ascii")}, separators=(",", ":"))
+
+
+def _fit_wide(doc, limit=_SNAPSHOT_WIDE_CHARS):
+    """The wide line, whatever the population. Sessions, their states and
+    names, capacity and schedule are never given up; detail goes a kind at a
+    time, first where nothing is happening, and `shed` names what went."""
+    agents = [a for ws in doc.get("workspaces", []) for a in ws.get("agents", [])]
+    resting = [a for a in agents if a.get("status") not in ("working", "blocked")]
+
+    def drop(rows, *keys):
+        hit = False
+        for a in rows:
+            for k in keys:
+                hit = a.pop(k, None) is not None or hit
+        return hit
+
+    def usage(*keys):
+        u = doc.get("usage")
+        return isinstance(u, dict) and any(
+            [u.pop(k, None) is not None for k in keys])
+    steps = (
+        ("resting_detail", lambda: drop(resting, "children", "events", "trail")),
+        ("usage_sessions", lambda: usage("sessions", "sessions_other")),
+        ("children", lambda: drop(agents, "children")),
+        ("events", lambda: drop(agents, "events", "trail")),
+        ("usage", lambda: doc.pop("usage", None) is not None),
+        ("cwd", lambda: drop(agents, "cwd", "cwd_source")),
+        ("telemetry", lambda: drop(
+            agents, "phase", "last_event", "last_stop", "last_stop_detail",
+            "last_stop_at", "tool_started_at", "tool", "activity", "cost_usd",
+            "output_tokens", "context_tokens", "context_window",
+            "context_window_source", "billing", "adapter", "effort")),
+    )
+    line = _pack_doc(doc)
+    for name, step in steps:
+        if len(line) <= limit:
+            break
+        if step():
+            doc.setdefault("shed", []).append(name)
+            line = _pack_doc(doc)
+    return line
+
+
 def _enforce_doc_cap(doc):
     """Shrink the document to the 64 KB wire cap (contract §0): children are
     dropped oldest-first (they are stored newest-first), then events
@@ -2313,7 +2367,7 @@ def _enforce_doc_cap(doc):
             a.pop(k, None)
 
 
-def _snapshot_doc():
+def _snapshot_doc(cap=True):
     """(doc, 0) or (None, 1) — the LIVE MAP document for TENDRIL Link's
     phone map (schema v3: the v1/v2 fields, optional per-agent telemetry
     with phase/events/children derived read-only by tendril_telemetry, and
@@ -2428,7 +2482,13 @@ def _snapshot_doc():
             doc["capabilities"].append("capacity_refresh")
     except Exception:
         pass
-    _enforce_doc_cap(doc)
+    # v0.3.5: `snapshot --wide` answers here
+    doc["capabilities"].append("wide")
+    if cap:
+        whole = _doc_bytes(doc)
+        _enforce_doc_cap(doc)
+        if _doc_bytes(doc) < whole:
+            doc["shed"] = ["plain"]         # 13 bytes: under the cap's slack
     return doc, 0
 
 
@@ -2446,17 +2506,18 @@ def _doc_etag(doc):
     return hashlib.sha256(blob).hexdigest()[:16]
 
 
-def _snapshot_cmd(if_none_match=None):
-    """`snapshot [--json] [--if-none-match <etag16>]` — non-interactive LIVE
+def _snapshot_cmd(if_none_match=None, wide=False):
+    """`snapshot [--json] [--wide] [--if-none-match <etag16>]` — non-interactive LIVE
     MAP document for the phone (phone/tendril snapshot dials this over plain
     SSH). --json is accepted and a no-op: the output is one compact JSON
     line either way. With --if-none-match matching the document's content
     etag, the reply is one tiny `{"not_modified":true,...}` line instead.
     Exit codes: 0 ok, 1 Herdr unreachable (stdout empty, reason on stderr),
     2 usage."""
-    doc, code = _snapshot_doc()
+    doc, code = _snapshot_doc(cap=not wide)
     if doc is None:
         return code
+    line = _fit_wide(doc) if wide else None
     etag = _doc_etag(doc)
     doc["etag"] = etag
     if if_none_match is not None and if_none_match == etag:
@@ -2466,7 +2527,7 @@ def _snapshot_cmd(if_none_match=None):
                           "capabilities": doc.get("capabilities", [])},
                          separators=(",", ":")))
         return 0
-    print(json.dumps(doc, separators=(",", ":")))
+    print(_pack_doc(doc) if wide else json.dumps(doc, separators=(",", ":")))
     return 0
 
 
@@ -4077,12 +4138,13 @@ def main():
                 return 2
             inm = val
             rest = rest[:i] + rest[i + 2:]
-        rest = [a for a in rest if a != "--json"]
+        wide = "--wide" in rest
+        rest = [a for a in rest if a not in ("--json", "--wide")]
         if rest:
-            print("usage: remote-agents snapshot [--json] "
+            print("usage: remote-agents snapshot [--json] [--wide] "
                   "[--if-none-match <etag>]", file=sys.stderr)
             return 2
-        return _snapshot_cmd(if_none_match=inm)
+        return _snapshot_cmd(if_none_match=inm, wide=wide)
     if args[:1] == ["install"]:
         return _install_cmd(args[1:])
     if args[:1] == ["capacity"]:
