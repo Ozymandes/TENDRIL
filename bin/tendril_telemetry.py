@@ -220,8 +220,7 @@ def _fresh_child(size, mtime):
 
 def _fresh_parent(size, mtime):
     e = _fresh_entry(size, mtime)
-    e.update({"children": {},            # child path -> child accumulator
-              "child_headers": {}})      # child path -> header verdict (once)
+    e["children"] = {}                       # child path -> child accumulator
     return e
 
 
@@ -1329,7 +1328,7 @@ def _backfill_cwd(path):
     return None
 
 
-def _jsonl_candidates(*dirs):
+def _jsonl_candidates(*dirs, cap=None):
     """Bounded newest-first [(path, mtime)] of regular *.jsonl files."""
     out = []
     for d in dirs:
@@ -1347,7 +1346,7 @@ def _jsonl_candidates(*dirs):
             if mt is not None and _is_regular(p):
                 out.append((p, mt))
     out.sort(key=lambda x: x[1], reverse=True)
-    return out[:CHILD_SCAN_CAP]
+    return out[:cap or CHILD_SCAN_CAP]
 
 
 def _safe_mtime(path):
@@ -1366,46 +1365,63 @@ def _child_ok(path, home):
     return _under_home(rp, home) and _is_regular(rp)
 
 
+_HEADERS = {}                   # path -> header projection; it never changes
+_DIR_CHILDREN = {}              # dir -> (when, {parent realpath: [children]})
+DIR_INDEX_S = 1.0
+DIR_SCAN_CAP = 2000             # newest files of one project looked at
+
+
+def _dir_children(d, home):
+    """Who in one project directory names whom as its parent: read once for
+    all sessions in it. Each of them used to go through its neighbours by
+    itself, 200 files a session, and with 128 sessions in one project that
+    alone was all the time there is. Gated through _child_ok BEFORE any byte
+    is read (a symlink escaping $HOME is never opened)."""
+    hit = _DIR_CHILDREN.get(d)
+    if hit is not None and _mono() - hit[0] < DIR_INDEX_S:
+        return hit[1]
+    index = {}
+    for p, mt in _jsonl_candidates(d, cap=DIR_SCAN_CAP):
+        h = _HEADERS.get(p)
+        if h is None:
+            if not _child_ok(p, home):
+                continue
+            h = _pi_header(p)
+            if h is None:
+                continue
+            if h:                           # an empty file may get one yet
+                if len(_HEADERS) > 4 * DIR_SCAN_CAP:
+                    _HEADERS.clear()
+                _HEADERS[p] = h
+        ps = h.get("parentSession")
+        if ps:
+            parent = os.path.realpath(ps)
+            if parent != os.path.realpath(p):
+                index.setdefault(parent, []).append((p, mt, h))
+    if len(_DIR_CHILDREN) > 256:
+        _DIR_CHILDREN.clear()
+    _DIR_CHILDREN[d] = (_mono(), index)
+    return index
+
+
 def _pi_child_candidates(parent_path, entry, home):
     """Bounded pi child candidates for one parent: same-dir sessions whose
     header names this file as parentSession (tintinweb Agent children), plus
     the pi-subagents layout <stem>/<runId>/run-*/session.jsonl and
     <stem>/forks/*.jsonl. Candidates are gated through _child_ok BEFORE any
-    byte is read (a symlink escaping $HOME is never opened). Header verdicts
-    are cached per parent entry so each child's first line is read at most
-    once. Same-dir candidates must also be at least as new as parent
+    byte is read (a symlink escaping $HOME is never opened). Same-dir candidates must also be at least as new as parent
     start - 60s."""
     d = os.path.dirname(parent_path)
     stem = os.path.basename(parent_path)[:-len(".jsonl")]
     stem_dir = os.path.join(d, stem)
-    headers = entry.setdefault("child_headers", {})
-    if len(headers) > 512:                   # bounded verdict memory
-        for k in list(headers)[:len(headers) - 512]:
-            del headers[k]
+    entry.pop("child_headers", None)         # verdicts per parent: v0.3.4
     floor = entry.get("started_at")
     floor = (floor - 60.0) if isinstance(floor, (int, float)) else None
     out = []                                 # (path, mtime, run_id, async, cid, name, ts)
-    for p, mt in _jsonl_candidates(d):
-        if os.path.realpath(p) == parent_path:
-            continue
-        if floor is not None and mt < floor:
-            continue
-        v = headers.get(p)
-        if not isinstance(v, dict):
-            # gate BEFORE the first (and only) header read; _scan_children
-            # re-verifies every candidate per call, so already-verdicted
-            # paths skip the realpath/stat work entirely on warm calls.
-            if not _child_ok(p, home):
-                headers[p] = {"parent": False}
-                continue
-            h = _pi_header(p) or {}
-            ps = h.get("parentSession")
-            v = {"parent": bool(ps and os.path.realpath(ps) == parent_path),
-                 "id": h.get("id"), "name": h.get("name"), "ts": h.get("ts")}
-            headers[p] = v
-        if v.get("parent"):
-            out.append((p, mt, None, False, v.get("id"), v.get("name"),
-                        v.get("ts")))
+    for p, mt, h in _dir_children(d, home).get(parent_path, ()):
+        if floor is None or mt >= floor:
+            out.append((p, mt, None, False, h.get("id"), h.get("name"),
+                        h.get("ts")))
     # pi-subagents run dirs: <stem>/<runId>/run-*/session.jsonl (+ forks/)
     run_rows = []
     try:
@@ -1830,7 +1846,6 @@ def for_agents(agents, budget=BUDGET_S, cache_path=None, home=None, now=None):
                                 or not isinstance(entry.get("trail"), str):
                             entry = _fresh_parent(st.st_size, st.st_mtime)
                         entry.setdefault("children", {})
-                        entry.setdefault("child_headers", {})
                         if "cwd" not in entry:
                             # pre-v0.3.1 cache entry: one bounded head read
                             # for the recorded cwd (see _backfill_cwd)

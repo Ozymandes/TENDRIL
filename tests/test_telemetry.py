@@ -1463,17 +1463,40 @@ class ChildSafety(ChildBase):
                 NOW - 90, parentSession=os.path.realpath(parent),
                 name="worker")) + "\n")
         os.symlink(victim, os.path.join(self.proj, "esc.jsonl"))
-        reads = {"n": 0}
+        read = []
         real_header = tt._pi_header
 
-        def counting(p):
-            reads["n"] += 1
+        def noting(p):
+            read.append(os.path.realpath(p))
             return real_header(p)
 
-        with mock.patch.object(tt, "_pi_header", counting):
+        with mock.patch.object(tt, "_pi_header", noting):
             res = self.run_tele([self.pi_agent(parent)])[0]
         self.assertNotIn("children", res)
-        self.assertEqual(reads["n"], 0, "outside-home child is never opened")
+        # by path, not by count (v0.3.5): the project's own files, the parent
+        # among them, are read once for the index of the directory
+        self.assertNotIn(os.path.realpath(victim), read,
+                         "outside-home child is never opened")
+        self.assertTrue(all(tt._under_home(p, self.home) for p in read), read)
+
+    def test_many_sessions_of_one_project_cost_one_look_each(self):
+        """v0.3.5: with 256 sessions in one directory each used to read 200
+        neighbours, the budget ran out, and most of them went without."""
+        kids = {}
+        agents = []
+        for i in range(256):
+            rows = [pi_session_header(NOW - 100, id="s%d" % i), pi_user(NOW - 100, "go")]
+            agents.append(self.pi_agent(self.parent("m%03d.jsonl" % i, rows)))
+        self.parent("kid.jsonl", [pi_session_header(
+            NOW - 90, name="worker", parentSession=os.path.realpath(
+                os.path.join(self.proj, "m200.jsonl")))])
+        looked = []
+        real = tt._pi_header
+        with mock.patch.object(tt, "_pi_header", lambda p: looked.append(p) or real(p)):
+            res = self.run_tele(agents)
+        self.assertTrue(all(r is not None for r in res))
+        self.assertLessEqual(len(looked), 257)
+        self.assertEqual([i for i, r in enumerate(res) if r.get("children")], [200])
 
     def test_parent_session_traversal_that_escapes_is_not_a_child(self):
         parent = self.parent("p4.jsonl", [
