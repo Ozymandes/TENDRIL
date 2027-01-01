@@ -101,7 +101,7 @@ function queue(title, kind) {
 // 6. the first prompt is left for the host until Pi has a file, and only then
 {
 	const { leavePrompt } = await import("./tendril-session-title.ts");
-	const file = path.join(home, "s.jsonl");
+	const file = path.join(home, "not-written-yet.jsonl");
 	const dir = path.join(state, "first-prompts");
 	check(leavePrompt(file, "hi") && leavePrompt(file, "Rebuild the index"), "prompts left");
 	const [name] = fs.readdirSync(dir);
