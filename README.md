@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/Ozymandes/TENDRIL/releases/latest"><picture>
     <source media="(max-width: 700px)" srcset="docs/assets/readme/nocturne/rail-mobile.svg">
-    <img src="docs/assets/readme/nocturne/rail.svg" alt="TENDRIL / Nocturne · Android + Linux · MIT license · v0.3.4">
+    <img src="docs/assets/readme/nocturne/rail.svg" alt="TENDRIL / Nocturne · Android + Linux · MIT license · v0.3.5">
   </picture></a>
 </p>
 
@@ -346,7 +346,7 @@ In the console `?` lists the keys. In a session, **Alt+D** detaches and leaves i
 
 **Under the surface.** The host is standard-library Python and a little shell, with no database. It answers the phone with one document. [Architecture](docs/ARCHITECTURE.md) · [the contract between phone and host](docs/LINK-CONTRACT-0.2.md) · [deep links](docs/DEEPLINK.md) · [changelog](CHANGELOG.md)
 
-**Evidence.** [What v0.3.4 was tested on](docs/V0.3.4.md), check by check, with what was not run, and [the same for v0.3.3](docs/V0.3.3.md), whose host it shares. Every screen on this page is an unretouched capture of v0.3.3 on the Android emulator with synthetic sessions: [provenance](docs/assets/readme/nocturne/PROVENANCE.md).
+**Evidence.** [What v0.3.5 was tested on](docs/V0.3.5.md), check by check, with what was not run, and the same for [v0.3.4](docs/V0.3.4.md) and [v0.3.3](docs/V0.3.3.md). Every screen on this page is an unretouched capture of v0.3.3 on the Android emulator with synthetic sessions: [provenance](docs/assets/readme/nocturne/PROVENANCE.md).
 
 ## Contributing
 
