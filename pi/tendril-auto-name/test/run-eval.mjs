@@ -32,6 +32,23 @@ let nowMs = 1_700_000_000_000;
 const realDateNow = Date.now;
 Date.now = () => nowMs;
 
+// ---- faked long timers: a retry in two hours is a step, not a wait ----
+let timers = [];
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+globalThis.setTimeout = (fn, ms, ...rest) => {
+	if (!(ms >= 1000)) return realSetTimeout(fn, ms, ...rest);
+	const t = { at: nowMs + ms, fn, unref() {} };
+	timers.push(t);
+	return t;
+};
+globalThis.clearTimeout = (t) => {
+	if (timers.includes(t)) timers = timers.filter((x) => x !== t);
+	else realClearTimeout(t);
+};
+const idle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => realSetTimeout(r, 0)); };
+let stateDir = null;
+
 function buildSessionManager(entrySpecs) {
 	const entries = [];
 	let prev = null;
@@ -68,6 +85,10 @@ async function runScenario(sc) {
 		fs.writeFileSync(path.join(extDir, "auto-session-name.json"), JSON.stringify(sc.config));
 	}
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	timers = [];
+	// scenarios of one host share its state when they say so
+	if (!sc.sameHost || !stateDir) stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "tendril-auto-name-state-"));
+	process.env.TENDRIL_STATE_DIR = stateDir;
 
 	const projectDir = path.join(home, "project");
 	fs.mkdirSync(projectDir, { recursive: true });
@@ -92,7 +113,7 @@ async function runScenario(sc) {
 			notify: (message, kind) => pi.notifications.push({ message, kind }),
 			confirm: async () => true,
 		},
-		sessionManager: buildSessionManager(sc.entries ?? []),
+		sessionManager: buildSessionManager(sc.resumed ? sc.entries ?? [] : []),
 		modelRegistry: {
 			find: (provider, model) => ({ id: model, provider, api: "openai-completions" }),
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key", headers: {}, env: {} }),
@@ -100,7 +121,11 @@ async function runScenario(sc) {
 	};
 
 	install(pi);
+	if (sc.resumed) setResponder(sc.resumed);
 	await handlers.session_start({ reason: "startup" }, ctx);
+	await idle();
+	ctx.sessionManager = buildSessionManager(sc.entries ?? []);
+	if (sc.child) ctx.sessionManager.getHeader = () => ({ parentSession: "/parent.jsonl" });
 	let pending = null;
 	for (const step of sc.steps ?? []) {
 		if (step.type === "settle") {
@@ -116,6 +141,17 @@ async function runScenario(sc) {
 			await handlers.session_info_changed({ name: step.name }, ctx);
 		} else if (step.type === "shutdown") {
 			handlers.session_shutdown();
+		} else if (step.type === "prompt") {
+			setResponder(step.respond);
+			const returned = handlers.before_agent_start({ prompt: step.text }, ctx);
+			if (returned !== undefined) throw new Error("the turn was held up");
+			await idle();
+		} else if (step.type === "timer") {
+			// the next retry comes due
+			setResponder(step.respond);
+			timers.sort((a, b) => a.at - b.at);
+			const t = timers.shift();
+			if (t) { nowMs = Math.max(nowMs, t.at); t.fn(); await idle(); }
 		} else if (step.type === "advance") {
 			nowMs += step.ms;
 		} else if (step.type === "autoName") {
@@ -134,6 +170,8 @@ async function runScenario(sc) {
 		names: pi.names,
 		marker: pi.entries.length ? pi.entries[0] : null,
 		llmCalls: state.calls.length,
+		waits: timers.map((t) => t.at - 1_700_000_000_000),
+		clock: nowMs - 1_700_000_000_000,
 		warnings: pi.notifications.filter((n) => n.kind === "warning").length,
 		notifications: pi.notifications.map((n) => ({ kind: n.kind, message: n.message })),
 		promptHasSummary: state.calls.some((c) => c.prompt.includes("Earlier session summary")),

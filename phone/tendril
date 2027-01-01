@@ -602,6 +602,7 @@ CAP_REFRESH=""
 SCHED_ARG2=""
 USAGE_WIN=""
 FORCE_SSH=""
+SNAP_WIDE=""
 if [ "$1" = "ssh" ]; then
     ALIAS="${2:-$DEFAULT_ALIAS}"
     FORCE_SSH=1
@@ -610,8 +611,10 @@ else
         attach | resolve | focus | link | enter)
             MODE="$1"; ALIAS="$DEFAULT_ALIAS"; ATTACH_ID="${2:-}" ;;
         snapshot)
-            { [ "$#" -eq 1 ] || [ "$#" -eq 2 ]; } || { echo "usage: tendril [<alias>] snapshot [etag]"; exit 2; }
-            MODE="snapshot"; ALIAS="$DEFAULT_ALIAS"; SNAP_ETAG="${2:-}" ;;
+            MODE="snapshot"; ALIAS="$DEFAULT_ALIAS"; shift
+            [ "${1:-}" != "wide" ] || { SNAP_WIDE=" --wide"; shift; }
+            [ "$#" -le 1 ] || { echo "usage: tendril [<alias>] snapshot [wide] [etag]"; exit 2; }
+            SNAP_ETAG="${1:-}" ;;
         link-manifest)
             [ "$#" -eq 1 ] || { echo "usage: tendril [<alias>] link-manifest"; exit 2; }
             MODE="link-manifest"; ALIAS="$DEFAULT_ALIAS" ;;
@@ -643,8 +646,10 @@ else
                 attach | resolve | focus | link | enter)
                     MODE="$2"; ALIAS="$1"; ATTACH_ID="${3:-}" ;;
                 snapshot)
-                    { [ "$#" -eq 2 ] || [ "$#" -eq 3 ]; } || { echo "usage: tendril [<alias>] snapshot [etag]"; exit 2; }
-                    MODE="snapshot"; ALIAS="$1"; SNAP_ETAG="${3:-}" ;;
+                    MODE="snapshot"; ALIAS="$1"; shift 2
+                    [ "${1:-}" != "wide" ] || { SNAP_WIDE=" --wide"; shift; }
+                    [ "$#" -le 1 ] || { echo "usage: tendril [<alias>] snapshot [wide] [etag]"; exit 2; }
+                    SNAP_ETAG="${1:-}" ;;
                 link-manifest)
                     [ "$#" -eq 2 ] || { echo "usage: tendril [<alias>] link-manifest"; exit 2; }
                     MODE="link-manifest"; ALIAS="$1" ;;
@@ -680,11 +685,14 @@ if [ "$MODE" = "snapshot" ]; then
     # optional second argument is the previous document's content etag
     # (D11 freshness): the host answers a tiny not-modified line when the
     # document is unchanged. Regex-validated here, single-quoted there.
+    # `wide` (v0.3.5): the document packed, so that hundreds of sessions fit
+    # the 100 KB Termux hands to an app. The app asks for it only where the
+    # host says it has it.
     case "$SNAP_ETAG" in
-        "") REMOTE_CMD="$REMOTE_BIN snapshot" ;;
+        "") REMOTE_CMD="$REMOTE_BIN snapshot$SNAP_WIDE" ;;
         [0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef][0123456789abcdef])
-            REMOTE_CMD="$REMOTE_BIN snapshot --if-none-match '$SNAP_ETAG'" ;;
-        *) echo "usage: tendril [<alias>] snapshot [etag]   (etag: 16 lowercase hex)"; exit 2 ;;
+            REMOTE_CMD="$REMOTE_BIN snapshot$SNAP_WIDE --if-none-match '$SNAP_ETAG'" ;;
+        *) echo "usage: tendril [<alias>] snapshot [wide] [etag]   (etag: 16 lowercase hex)"; exit 2 ;;
     esac
 elif [ "$MODE" = "link-manifest" ]; then
     # the staged Link build's manifest (v0.2.x update check): read-only,
@@ -855,6 +863,18 @@ case "$MODE" in
     snapshot | schedule | capacity | usage | health | herdr | rename | link-manifest)
         _t_log transport-chosen-ssh
         _t_log ssh-exec
+        # Termux shares its 100 KB between stdout and stderr: with one ssh
+        # warning beside it, half of a packed answer would be cut off. What
+        # ssh says is kept, and said only when the call failed.
+        if [ -n "$SNAP_WIDE" ]; then
+            _said=$(mktemp 2>/dev/null) || _said=/dev/null
+            ssh -o BatchMode=yes -o ConnectTimeout=$CONNECT_S $BATCH_CM_OPTS \
+                "$ALIAS" "$REMOTE_CMD" 2>"$_said"
+            _rc=$?
+            [ "$_rc" -eq 0 ] || cat "$_said" >&2
+            [ "$_said" = /dev/null ] || rm -f "$_said"
+            exit "$_rc"
+        fi
         exec ssh -o BatchMode=yes -o ConnectTimeout=$CONNECT_S $BATCH_CM_OPTS \
             "$ALIAS" "$REMOTE_CMD" ;;
 esac

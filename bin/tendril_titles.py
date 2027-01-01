@@ -81,6 +81,9 @@ entries are never instructions), else the salient-term summary — else the
 workspace fallback, exactly as for Pi.
 """
 
+import contextlib
+import glob
+import hashlib
 import json
 import os
 import re
@@ -96,18 +99,22 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".local", "state", "tendril")
 CACHE_FILE = os.path.join(STATE_DIR, "session-titles.json")
 PENDING_FILE = os.path.join(STATE_DIR, "pending-titles.json")
+NAMES_NAME = "session-names.json"       # beside the cache: names read so far, per session
 PI_SESSIONS_DIR = os.path.join(HOME, ".pi", "agent", "sessions")
 
 CACHE_SCHEMA = 1
 PENDING_SCHEMA = 1
 PENDING_TTL_S = 600                     # a pending native rename expires
-PENDING_CAP = 32
+PENDING_CAP = 256                       # one entry per pane; 128 launches at once fit
 
 WIRE_TITLE_CAP = 48                     # contract: `title` <= 48 chars
 DERIVE_CAP = 32                         # §11 level-4 cap
+EVIDENCE_CAP = 40                       # a title read off a heading, a brief or a question
+FIRST_TURNS = 4                         # "hi" first, the task second: turns read for evidence
 CHILD_TASK_CAP = 24                     # the short task label after the role
 
 RESOLVE_BUDGET_S = 1.5                  # whole-snapshot title budget
+RESOLVE_HARD_S = 3.0                    # and for those that have no title yet
 
 SOURCES = ("manual", "herdr", "native", "scheduler", "llm", "instruction",
            "summary", "workspace")
@@ -120,7 +127,7 @@ DERIVED_SOURCES = ("instruction", "summary")
 # cached derived title re-derives once under the new rules (v2: questions,
 # path-first statements and verb-only commands no longer derive; the
 # summary level is retired from session naming).
-DERIVER_VERSION = 2
+DERIVER_VERSION = 2                     # evidence titles (v0.3.5) only fill gaps: no bump
 # The Pi custom entry TENDRIL's extension appends beside a name it applied
 # (`{"source": "manual"|"scheduler", "name": ...}`) — provenance Pi's own
 # session_info entry cannot carry.
@@ -849,6 +856,209 @@ def derive_title(text, limit=DERIVE_CAP):
     return _weak_verb_object(title) if title else None
 
 
+# ---------------------------------------------------------------- evidence
+# derive_title() wants an instruction in prose. Half of the real first
+# prompts are something else: a heading, a worker's brief, a question. Each
+# still names its subject, in its own words; that is what is taken, and
+# nothing is added. Used only when no turn yields a proper instruction title.
+_HEAD_NOISE = frozenset(
+    "project owner operation mission phase master directive definitive final "
+    "the a an of and build complete ultimate resume from continue continuation "
+    "commission task prompt handoff".split())
+_LANE_RE = re.compile(
+    r"^you are (?:the |an? )?(?:now )?(?:worker |lane |agent )?"
+    r"(?P<id>[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\b", re.IGNORECASE)
+_ROLE_RE = re.compile(
+    r"^you are (?:acting as )?(?:the |an? )(?:[A-Za-z-]+, )*(?P<role>[A-Za-z][A-Za-z -]{3,60}?)"
+    r"(?=[.,:;(]| who| that| for | of | in | responsible|$)", re.IGNORECASE)
+_DOC_RE = re.compile(r"(?:^|[\s`(])((?:[\w.-]+/)*[\w-]{4,}\.(?:md|txt|json|ya?ml))\b")
+_ASK_LEAD = frozenset("""
+is are was were do does did can could should would will may might must has
+have had what what's why how where when which who whom whose actually really
+exactly please the a an my our your this that these those any some we i you it
+there to so and also just still now if of about current actual real
+""".split())
+_CLAUSE_END_RE = re.compile(r"[.!?,;:](?=\s|$)|[()\[\]{}|]|\s[—–-]\s|/| and | or | that | which | so | because | when | if |\n")
+
+
+# "We are doing a …", "You are configuring my …": who does it is not the subject
+_DOING_RE = re.compile(
+    r"^(?:we|you|i)(?: are|'re| am|'m) (?:now |about to |currently )?"
+    r"(?:doing|performing|starting|opening|resuming|continuing|running|preparing"
+    r"|working (?:on|in|inside)|operating (?:in|inside)|configuring|building"
+    r"|entering|beginning) ", re.IGNORECASE)
+# a piece of a sentence that says something ABOUT a thing is not its name
+_SAYS_RE = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|i've|you've|we've|i|you|we|it|they|"
+    r"finishes|returns?|exactly|goal|issue|job|important|critical|reply)\b", re.IGNORECASE)
+
+
+def _evidence_words(text, lead=()):
+    words = [_clean_token(w) for w in _TOKEN_SPLIT_RE.split(text) if w]
+    words = [w for w in words if w and not _is_noise(w)
+             and any(ch.isalnum() for ch in w)
+             and not _SENTINEL_LINE_RE.match(w)]
+    while words and words[0].lower() in lead:
+        words.pop(0)
+    return words
+
+
+def _fit(words, limit):
+    """At most five words and `limit` characters, never ending on a word that
+    needs another one, never cutting inside a word."""
+    out = []
+    for w in words:
+        if len(out) >= 5 or len(" ".join(out + [w])) > limit:
+            break
+        out.append(w)
+    while out and out[-1].lower().strip("'") in (_TAIL_STOP | _LEAD_ARTICLE):
+        out.pop()
+    return out
+
+
+def _wrap_evidence(words, limit, least=2):
+    words = _fit(words, limit)
+    t = " ".join(_sentence_case(words))
+    if len(_meaningful_words(words)) < least or _DEBRIS_CHARS_RE.search(
+            t.replace("'", "")):
+        return None
+    if re.sub(r"[^a-z0-9 ]", "", t.lower()).strip() in _BANNED \
+            or _GREETING_RE.match(t):
+        return None
+    return t
+
+
+def _capitals(line):
+    """A heading set in capitals, whatever signs stand between its words."""
+    letters = [ch for ch in line if ch.isalpha()]
+    return len(letters) >= 4 and sum(c.isupper() for c in letters) > 0.85 * len(letters)
+
+
+def _title_from_heading(line, limit):
+    parts = [x for x in re.split(r"\s+[—–|-]+\s+|:\s+|\s+#+\s+|\s{2,}", line) if x]
+    best = None
+    for part in parts[:4]:
+        words = _evidence_words(part, _HEAD_NOISE)
+        while words and words[-1].lower() in ("pass", "directive"):
+            words.pop()
+        own = [w for w in _meaningful_words(words)
+               if w.lower() not in _HEAD_NOISE | _PRODUCT_WORDS]
+        if len(own) >= 2 or (own and len(words) >= 2):
+            t = _wrap_evidence(words, limit)
+            if t:
+                return t
+        if best is None and len(words) >= 2 \
+                and any(ch.isdigit() for w in words for ch in w):
+            best = _wrap_evidence(words, limit, 1)  # "Tendril link v0.3.5"
+    return best
+
+
+def derive_evidence(turns, limit=EVIDENCE_CAP):
+    """A title from the first turns when none of them is a plain instruction:
+    a worker's own id, a heading, a role with its document, the subject of a
+    question. None when there is no such thing ("hi", a protocol line, "reply
+    with exactly …"): then the session has no evidence yet, and is not given
+    a made-up name."""
+    for turn in (turns or [])[:FIRST_TURNS]:
+        if not isinstance(turn, str) or not turn.strip():
+            continue
+        text = turn.strip()
+        if text[:1] in "{[<" or text[:1] == "/" and " " not in text \
+                or re.match(r"^(reply|respond|answer) (with )?(exactly|only)",
+                            text, re.IGNORECASE):
+            continue
+        lines = [x.strip() for x in text.replace("\r", "\n").split("\n")
+                 if x.strip() and not _BANNER_RE.match(x.strip())][:6]
+        if not lines:
+            continue
+        flat = " ".join(lines)
+        flat = re.sub(r"^(project|repo|repository|working directory|cwd)\s*:\s*"
+                      r"\S*/\S*\s*", "", flat, flags=re.IGNORECASE)
+        m = _LANE_RE.match(flat)
+        if m and re.search(r"\d", m.group("id")):
+            around = re.search(r"\b(?:of|for) (?:the )?(?:[a-z-]+ )*?"
+                               r"([A-Z][A-Z0-9]{2,}|[A-Z][a-z]+[A-Z]\w+)\b", flat[:240])
+            words = ([around.group(1)] if around else []) + [m.group("id")]
+            return " ".join(words)[:limit]
+        head = lines[0]
+        if _HEADER_RE.match(head) or _capitals(
+                re.split(r"\s+[—–-]\s+|:\s", head)[0]):
+            for line in lines[:4]:
+                if line is not head and not _HEADER_RE.match(line) \
+                        and not _capitals(line):
+                    break
+                t = _title_from_heading(_HEADER_RE.sub("", line).strip("# "), limit)
+                if t:
+                    return t
+        doc = _DOC_RE.search(flat[:600])
+        stem = os.path.splitext(os.path.basename(doc.group(1)))[0] if doc else None
+        m = _ROLE_RE.match(flat)
+        if m:
+            words = [w for w in _evidence_words(m.group("role"))
+                     if w.lower() not in ("world-class", "senior", "lead",
+                                          "exceptional", "expert")]
+            if stem and len(words) <= 3:
+                words = words + [stem]
+            t = _wrap_evidence(words, limit)
+            if t:
+                return t
+        if re.match(r"^read\b", flat, re.IGNORECASE):
+            docs = [os.path.splitext(os.path.basename(x))[0]
+                    for x in _DOC_RE.findall(flat[:600])]
+            docs = [x for x in docs if not re.match(
+                r"^(common|readme|agents|claude|rules)", x, re.IGNORECASE)]
+            if docs:
+                return sanitize_title("Read " + docs[0], limit)
+        sentences = re.split(r"(?<=[.!?])\s+", flat)[:4]
+        # the first sentence with a subject: what is asked about, not that it is asked
+        for sent in sentences:
+            if _is_noise(_clean_token(sent.split(" ", 1)[0])):
+                continue                    # its subject is a path: not a name
+            doing = _DOING_RE.match(sent)
+            if doing:
+                sent = sent[doing.end():]
+            elif any(rx.match(sent) for rx in _SKIP_LINE_RES) \
+                    or _NEGATIVE_CLAUSE_RE.match(sent) or _PREAMBLE_RE.match(sent):
+                continue
+            low = sent.lower()
+            for f in _FILLERS:
+                if low.startswith(f + " "):
+                    sent = sent[len(f):].strip()
+                    low = sent.lower()
+            words = _evidence_words(
+                " ".join(_evidence_words(sent, _ASK_LEAD)), _ASK_LEAD)
+            clause = _CLAUSE_END_RE.split(" ".join(words))[0]
+            t = _wrap_evidence(_evidence_words(clause), limit)
+            if t and not _SAYS_RE.search(t) and _weak_verb_object(t):
+                return t
+    return None
+
+
+def _behind_a_question(text):
+    """"Is the path right? Fix the staging race": the instruction after it."""
+    parts = re.split(r"(?<=[.!?])\s+", " ".join((text or "").split()))[:4]
+    if len(parts) < 2 or not parts[0].endswith("?"):
+        return None
+    for sent in parts[1:]:
+        t = derive_title(sent) if not _SAYS_RE.search(sent[:24]) else None
+        if t:
+            return t
+    return None
+
+
+def derive_from_turns(turns):
+    """(title, tier) over the first turns: 1 = an instruction in prose, from
+    the earliest turn that is one; 2 = other evidence; (None, 0) = none yet."""
+    for t in (turns or [])[:FIRST_TURNS]:
+        d = derive_title(t) or _behind_a_question(t)
+        d = sanitize_title(d, WIRE_TITLE_CAP) if d else None
+        if d:
+            return d, 1
+    d = derive_evidence(turns)
+    d = sanitize_title(d, WIRE_TITLE_CAP) if d else None
+    return (d, 2) if d else (None, 0)
+
+
 def derive_summary(turns, limit=DERIVE_CAP):
     """§11 level 5: deterministic salient-term extraction across the first
     user turns — a NOUN PHRASE, never "<Model> Running", "<sentinel> Reply"
@@ -1226,28 +1436,20 @@ def claude_transcript_path(uuid, home=None):
 
 
 def _claude_session_start(path):
-    """The transcript's own start epoch: the first line's timestamp, else
-    the file mtime — the pane-reuse pin for UUID-keyed sessions (stable as
-    the transcript grows). Cached per mtime."""
+    """The transcript's own start epoch: the first timestamp among its head
+    lines (many begin with untimed bookkeeping rows), else None. Never the
+    file's mtime: that moves with every line written, and a cached name
+    pinned to it went stale two minutes after the session wrote again.
+    Cached per mtime."""
     key = (path, _safe_mtime(path), "clstart")
     hit = _memo_get(key)
     if hit is not None and "start" in hit:
         return hit["start"]
     start = None
-    try:
-        with open(path, "rb") as f:
-            head = f.read(HEADER_BYTES)
-    except OSError:
-        head = b""
-    line = head.split(b"\n", 1)[0][:HEADER_BYTES]
-    try:
-        d = json.loads(line)
-    except Exception:
-        d = None
-    if isinstance(d, dict):
+    for d in _iter_jsonl(path, window=65536):
         start = _iso_to_epoch(d.get("timestamp"))
-    if not start:
-        start = _safe_mtime(path)
+        if start:
+            break
     return _memo_put(key, {"start": start}).get("start")
 
 
@@ -1323,6 +1525,113 @@ def claude_first_instructions(path, max_turns=3, window=SCAN_MAX):
     return _memo_put(key, {"turns": turns}).get("turns") or []
 
 
+# ------------------------------------------------------------------------
+# Codex rollouts (~/.codex/sessions/<y>/<m>/<d>/rollout-<time>-<uuid>.jsonl)
+
+
+def codex_transcript_path(uuid, home=None):
+    """Locate one Codex rollout by its session id: a regular file under
+    $HOME, memoized per process. None when there is none."""
+    home = home or HOME
+    if not isinstance(uuid, str) or not UUID_RE.match(uuid):
+        return None
+    mkey = ("cxlocate", home, uuid)
+    hit = _memo_get(mkey)
+    if hit is not None:
+        return hit.get("path")
+    path = None
+    for p in sorted(glob.glob(os.path.join(
+            glob.escape(home), ".codex", "sessions", "*", "*", "*",
+            "rollout-*-" + uuid + ".jsonl"))):
+        rp = os.path.realpath(p)
+        if _is_regular(rp) and _under_home(rp, home):
+            path = rp
+            break
+    return _memo_put(mkey, {"path": path}).get("path")
+
+
+def _codex_user_text(d):
+    """One rollout row's user instruction, or None: injected context
+    (<environment_context>, <user_instructions>, AGENTS.md) is not one."""
+    p = d.get("payload")
+    if not isinstance(p, dict):
+        return None
+    if d.get("type") == "event_msg" and p.get("type") == "user_message":
+        text = p.get("message")
+    elif d.get("type") == "response_item" and p.get("type") == "message" \
+            and p.get("role") == "user" and isinstance(p.get("content"), list):
+        text = "\n".join(c["text"] for c in p["content"]
+                         if isinstance(c, dict) and isinstance(c.get("text"), str))
+    else:
+        return None
+    text = text.strip() if isinstance(text, str) else ""
+    if not text or text[:1] == "<" or text.startswith("# AGENTS.md"):
+        return None
+    return text[:INSTRUCTION_CAP]
+
+
+def codex_first_instructions(path, max_turns=3, window=SCAN_MAX):
+    turns = []
+    for d in _iter_jsonl(path, window=window):
+        text = _codex_user_text(d)
+        if text and text not in turns:      # one prompt, recorded two ways
+            turns.append(text)
+            if len(turns) >= max_turns:
+                break
+    return turns
+
+
+def codex_thread_name(uuid, home=None, first_instruction=None):
+    """The latest name Codex keeps for a thread (~/.codex/session_index.
+    jsonl), unless it is only the prompt's own beginning cut off."""
+    path = os.path.join(home or HOME, ".codex", "session_index.jsonl")
+    name = None
+    for d in _iter_jsonl(path, window=4 * 1024 * 1024):
+        if d.get("id") == uuid and isinstance(d.get("thread_name"), str):
+            name = d["thread_name"].strip() or name
+    if not name:
+        return None
+    flat = " ".join((first_instruction or "").split()).lower()
+    if flat.startswith(" ".join(name.split()).lower().rstrip("….")):
+        return None
+    return sanitize_title(name)
+
+
+def _turns_of(key, claude_tx=None, codex_tx=None, home=None):
+    if claude_tx:
+        return claude_first_instructions(claude_tx, max_turns=FIRST_TURNS)
+    if codex_tx:
+        return codex_first_instructions(codex_tx, max_turns=FIRST_TURNS)
+    if key and os.path.isabs(key) and key.endswith(".jsonl") \
+            and _is_regular(key) and _under_home(os.path.realpath(key), home):
+        _drop_first_prompt(key, home)
+        return first_instructions(key, max_turns=FIRST_TURNS)
+    if key and os.path.isabs(key) and key.endswith(".jsonl"):
+        return _first_prompts(key, home)
+    return []
+
+
+def _first_prompt_file(key, home=None):
+    return os.path.join(
+        home or HOME, ".local", "state", "tendril", "first-prompts",
+        hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:32] + ".json")
+
+
+def _first_prompts(key, home=None):
+    """What the courier left of a Pi session that has no file yet: Pi writes
+    it with the first answer, minutes after the prompt sometimes."""
+    turns = _load_json(_first_prompt_file(key, home)).get("turns")
+    return [t[:INSTRUCTION_CAP] for t in turns
+            if isinstance(t, str)][:FIRST_TURNS] if isinstance(turns, list) else []
+
+
+def _drop_first_prompt(key, home=None):
+    try:
+        os.unlink(_first_prompt_file(key, home))
+    except OSError:
+        pass
+
+
 def first_instructions(path, max_turns=3, window=SCAN_MAX):
     """The first <= max_turns user instructions, each capped, oldest first.
     Cached per mtime; the raw text never leaves this module's callers that
@@ -1342,6 +1651,15 @@ def first_instructions(path, max_turns=3, window=SCAN_MAX):
             continue
         turns.append(text.strip()[:INSTRUCTION_CAP])
     return _memo_put(key, {"turns": turns}).get("turns") or []
+
+
+def session_sid(key):
+    """The session's identity on the wire: 12 hex of sha256 over the cache
+    key. The phone tells by it whether a pane still holds the same session;
+    neither the path nor the id can be read back from it."""
+    if not key:
+        return None
+    return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def session_key(agent, home=None):
@@ -1371,10 +1689,65 @@ def session_key(agent, home=None):
 def _load_json(path):
     try:
         with open(path, "rb") as f:
-            d = json.loads(f.read(4 * 1024 * 1024))
+            d = json.loads(f.read(64 * 1024 * 1024))
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+
+
+@contextlib.contextmanager
+def _locked(path):
+    """One writer at a time over a shared state file. A poll and a rename
+    each read, change and write the whole file: without this the slower one
+    put back what it had read, and the other's name was gone."""
+    f = None
+    try:
+        import fcntl
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        f = open(path + ".lock", "a")
+        fcntl.flock(f, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        pass                                # an unlocked write beats none
+    try:
+        yield
+    finally:
+        if f is not None:
+            f.close()
+
+
+def _set_aside(path):
+    """A state file that does not parse is kept beside, never written over."""
+    try:
+        if os.path.getsize(path) and not _load_json(path):
+            with open(path, "rb") as f:
+                json.loads(f.read())
+    except ValueError:
+        try:
+            os.replace(path, "%s.corrupt-%d" % (path, int(time.time())))
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def merge_cache(changed, before, cache_path=None):
+    """Write only what this process changed: {key: entry | None}, each over
+    the entry it was derived from. What somebody else wrote meanwhile (a
+    rename from the phone) stands."""
+    if not changed:
+        return
+    path = cache_path or CACHE_FILE
+    with _locked(path):
+        _set_aside(path)
+        disk = load_cache(path)
+        for k, v in changed.items():
+            if disk.get(k) != before.get(k):
+                continue
+            if v is None:
+                disk.pop(k, None)
+            else:
+                disk[k] = v
+        _save_cache(disk, path)
 
 
 def _save_json(path, doc, mode=0o600):
@@ -1411,7 +1784,7 @@ def _save_cache(titles, cache_path=None):
     _save_json(cache_path or CACHE_FILE, {"schema_version": CACHE_SCHEMA, "titles": titles})
 
 
-def _cache_valid(entry, start):
+def _cache_valid(entry, start, key=None):
     """Pane-reuse guard: the entry pins the session's own start; a session
     whose start differs (a reused pane, a new transcript) never inherits.
     A DERIVED entry is valid only for the deriver version that wrote it:
@@ -1430,6 +1803,8 @@ def _cache_valid(entry, start):
     if entry.get("source") in DERIVED_SOURCES \
             and entry.get("dv") != DERIVER_VERSION:
         return False
+    if key and UUID_RE.match(key):
+        return True                         # the id IS the session: no pin needed
     cs, s = entry.get("session_start"), start
     if isinstance(cs, (int, float)) and isinstance(s, (int, float)):
         if abs(cs - s) > 120:
@@ -1438,13 +1813,11 @@ def _cache_valid(entry, start):
 
 
 def _start_of(agent, key):
-    """The session's start epoch when the transcript is local: the header
-    ts, else the file mtime. None for UUID-keyed (Claude) sessions."""
+    """The session's start epoch when the transcript says it: the header ts.
+    None otherwise (Claude and Codex ids are the session's own; a file's
+    mtime is no start: it moves)."""
     if key and os.path.isabs(key) and key.endswith(".jsonl"):
-        h = session_header(key)
-        if h.get("ts"):
-            return h["ts"]
-        return _safe_mtime(key)
+        return session_header(key).get("ts")
     return None
 
 
@@ -1462,6 +1835,112 @@ def _store(titles, key, title, source, start, pane=None):
         entry["pane"] = pane
     titles[key] = entry
     return entry
+
+
+# --------------------------------------------------------------------------
+# names read so far
+#
+# A transcript names its session anywhere in it: Pi's `/name` an hour in,
+# Claude's `/rename`, a model's title. Reading only the first and last
+# 256 KB lost such a name as soon as enough was written after it. Each
+# transcript is now read once, forwards, and only what was added since; what
+# was found stays on record, so a file that is missing for a moment, a poll
+# that ran out of time or a restart cannot take a known name away.
+
+NAMES_SCHEMA = 1
+NAMES_STEP = 32 * 1024 * 1024               # bytes of one transcript per poll
+NAMES_KEEP_S = 90 * 86400
+_NAME_MARKS = (b'"session_info"', b'"tendril-title"', b'"custom-title"',
+               b'"ai-title"', b'"summary"')
+
+
+def names_path(cache_path=None):
+    return os.path.join(os.path.dirname(cache_path or CACHE_FILE), NAMES_NAME)
+
+
+def load_names(cache_path=None):
+    d = _load_json(names_path(cache_path))
+    n = d.get("sessions") if d.get("schema_version") == NAMES_SCHEMA else None
+    return n if isinstance(n, dict) else {}
+
+
+def _read_names(path, rec, step=NAMES_STEP):
+    """Advance one record over what its transcript gained. True when it has
+    read to the end."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if rec.get("ino") != st.st_ino or rec.get("off", 0) > st.st_size:
+        for k in ("off", "first", "best", "marks", "count"):
+            rec.pop(k, None)                # another file: read it anew
+        rec["ino"] = st.st_ino
+    off = rec.get("off", 0)
+    if off == st.st_size:
+        return True
+    end = min(st.st_size, off + step)
+    with open(path, "rb") as f:
+        f.seek(off)
+        blob = f.read(end - off)
+    cut = blob.rfind(b"\n") + 1
+    if not cut:                             # one unfinished line
+        if end < st.st_size:
+            rec["off"] = end                # longer than a step: no name row
+            return False
+        return True
+    if any(m in blob for m in _NAME_MARKS):
+        for line in blob[:cut].split(b"\n"):
+            if len(line) > 262144 or not any(m in line for m in _NAME_MARKS):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                _note_name(rec, d)
+    rec["off"] = off + cut
+    return end == st.st_size
+
+
+def _note_name(rec, d):
+    t = d.get("type")
+    if t == "custom" and d.get("customType") == TITLE_MARKER:
+        data = d.get("data")
+        if isinstance(data, dict) and isinstance(data.get("name"), str) \
+                and data.get("source") in ("manual", "scheduler", "llm"):
+            marks = rec.setdefault("marks", {})
+            marks.pop(sanitize_title(data["name"]) or "", None)
+            marks[sanitize_title(data["name"]) or ""] = data["source"]
+            while len(marks) > 16:
+                marks.pop(next(iter(marks)))
+        return
+    # rank: a name the person gave in Claude outlives the ones Claude makes
+    raw, rank = {"session_info": (d.get("name"), 0),
+                 "custom-title": (d.get("customTitle"), 1),
+                 "ai-title": (d.get("aiTitle"), 0),
+                 "summary": (d.get("summary"), 0)}.get(t, (None, 0))
+    name = sanitize_title(raw, WIRE_TITLE_CAP)
+    if not name:
+        return
+    ts = _iso_to_epoch(d.get("timestamp")) or 0
+    best = rec.get("best")
+    rec["count"] = rec.get("count", 0) + 1
+    if best is None or (rank, ts) >= (best.get("rank", 0), best.get("ts") or 0) \
+            or rank >= best.get("rank", 0) and not ts:
+        rec["best"] = {"name": name, "ts": ts, "rank": rank}
+
+
+def _names_of(path, key, names):
+    """{name, ts, only, marker} like pi_native_info, over the WHOLE file."""
+    rec = names.setdefault(key, {})
+    if _read_names(path, rec) or rec.get("best"):
+        best = rec.get("best")
+        if not best:
+            return {"name": None, "ts": None, "only": False, "marker": None}
+        return {"name": best["name"], "ts": best["ts"] or None,
+                "only": rec.get("count") == 1,
+                "marker": (rec.get("marks") or {}).get(best["name"])}
+    return pi_native_info(path)             # still catching up: the two ends
 
 
 # --------------------------------------------------------------------------
@@ -1496,7 +1975,7 @@ def _herdr_title(agent):
     return None
 
 
-def _native_title(agent, key, titles, now, home=None):
+def _native_title(agent, key, titles, now, home=None, names=None):
     """The harness's own explicit session name: (title, source, ts) | None.
     Pi: the session_info name — EXCEPT a name TENDRIL's pre-0.2.6
     extension derived and stored itself (looks_auto_named, set once, no
@@ -1508,9 +1987,9 @@ def _native_title(agent, key, titles, now, home=None):
     — humanized, plus the short task label from the session's own first
     instruction when one derives."""
     home = home or HOME
-    if key and os.path.isabs(key) and key.endswith(".jsonl") \
-            and _is_regular(key):
-        info = pi_native_info(key)
+    names = names if names is not None else {}
+    if key and os.path.isabs(key) and key.endswith(".jsonl"):
+        info = _names_of(key, key, names)
         name = info.get("name")
         if not name:
             return None
@@ -1529,16 +2008,27 @@ def _native_title(agent, key, titles, now, home=None):
         if info.get("marker"):
             return name, info["marker"], info.get("ts")
         if info.get("only"):
-            turns = first_instructions(key, max_turns=1)
-            if turns and looks_auto_named(name, turns[0]):
+            rec = names.setdefault(key, {})
+            if rec.get("judged") != name:   # judged once, not on every poll
+                turns = first_instructions(key, max_turns=1)
+                rec["judged"] = name
+                rec["guess"] = bool(turns and looks_auto_named(name, turns[0]))
+            if rec.get("guess"):
                 return None             # a stored guess, not a native name
         return name, "native", info.get("ts")
     if key and UUID_RE.match(key):
-        cl = claude_transcript_path(key, home)
-        if cl:
-            name = claude_native_title(cl)
-            if name:
-                return name, "native", None
+        cleared = (titles or {}).get(key) or {}
+        cleared = cleared.get("cleared") if isinstance(cleared, dict) else None
+        if str(agent.get("agent") or "").strip().lower() == "codex":
+            cx = codex_transcript_path(key, home)
+            turns = codex_first_instructions(cx, max_turns=1) if cx else []
+            name = codex_thread_name(key, home, turns[0] if turns else None)
+        else:
+            cl = claude_transcript_path(key, home)
+            name = _names_of(cl, key, names)["name"] if cl else \
+                ((names.get(key) or {}).get("best") or {}).get("name")
+        if name and name != cleared:
+            return name, "native", None
     return None
 
 
@@ -1615,7 +2105,7 @@ def _sent_to_existing(pane, schedule_tasks, title):
 
 
 def resolve_agent(agent, workspace_label, schedule_tasks,
-                  titles=None, home=None, now=None):
+                  titles=None, home=None, now=None, names=None):
     """(title|None, source|None) for one agent row. The precedence (each
     level only when every level above it yields nothing):
 
@@ -1649,14 +2139,17 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
     harness = str(agent.get("agent") or "").strip().lower() or "agent"
     pane = agent.get("pane_id")
     key = session_key(agent, home)
+    by_id = bool(key and UUID_RE.match(key))
     claude_tx = claude_transcript_path(key, home) \
-        if key and UUID_RE.match(key) else None
+        if by_id and harness != "codex" else None
+    codex_tx = codex_transcript_path(key, home) \
+        if by_id and harness == "codex" else None
     start = _start_of(agent, key)
     if start is None and claude_tx:
         start = _claude_session_start(claude_tx)
 
     cached = titles.get(key) if key else None
-    valid = _cache_valid(cached, start)
+    valid = _cache_valid(cached, start, key)
     manual = cached if valid and cached.get("source") == "manual" else None
 
     # 1 herdr — top for explicit renames; the label that mirrors the
@@ -1668,7 +2161,7 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
 
     # 2 manual / native — the most recent explicit human act wins. An
     # llm-marked native name is NOT a human act: split it out for level 4.
-    nat = _native_title(agent, key, titles, now, home=home)
+    nat = _native_title(agent, key, titles, now, home=home, names=names)
     nat_llm = None
     if nat is not None and nat[1] == "llm":
         nat_llm, nat = nat, None
@@ -1708,21 +2201,26 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
     if valid and cached.get("source") == "llm":
         return cached["title"], "llm"
 
-    # 5 instruction — cached guesses hold within one deriver version
-    if valid and cached.get("source") in DERIVED_SOURCES:
+    # 5 instruction — cached guesses hold within one deriver version. A
+    # second-rate one (tier 2) gives way, once, to a proper instruction in
+    # the turns that follow
+    held = valid and cached.get("source") in DERIVED_SOURCES
+    if held and (cached.get("tier") != 2
+                 or cached.get("turns", 0) >= FIRST_TURNS):
         return cached["title"], cached["source"]
-    tx_turns = []
-    if key and os.path.isabs(key) and key.endswith(".jsonl") \
-            and _is_regular(key) and _under_home(os.path.realpath(key), home):
-        tx_turns = first_instructions(key, max_turns=1)
-    elif claude_tx:
-        tx_turns = claude_first_instructions(claude_tx, max_turns=1)
-    if tx_turns:
-        t4 = derive_title(tx_turns[0])
-        t4 = sanitize_title(t4, WIRE_TITLE_CAP) if t4 else None
-        if t4:
-            _store(titles, key, t4, "instruction", start, pane)
+    turns = _turns_of(key, claude_tx, codex_tx, home)
+    if held and len(turns) <= cached.get("turns", 0):
+        return cached["title"], cached["source"]
+    if turns:
+        t4, tier = derive_from_turns(turns)
+        if t4 and not (held and tier == 2):
+            e = _store(titles, key, t4, "instruction", start, pane)
+            if tier == 2:
+                e.update(tier=2, turns=len(turns))
             return t4, "instruction"
+    if held:
+        titles[key] = dict(cached, turns=len(turns))
+        return cached["title"], cached["source"]
 
     # 6 workspace fallback (deterministic; not persisted)
     wl = sanitize_title(workspace_label, 24) if workspace_label else None
@@ -1735,42 +2233,98 @@ def resolve_agent(agent, workspace_label, schedule_tasks,
 
 
 def annotate_document(doc, rows, home=None, cache_path=None, now=None):
-    """Attach `title` + `title_source` to every agent in a snapshot doc and
-    `title` to every child. `rows` are collect()'s selector rows in doc
-    order. Best-effort by contract: any failure just leaves fields off."""
+    """Attach `title` + `title_source` (and `sid`, the session's identity) to
+    every agent in a snapshot doc. `rows` are collect()'s selector rows in
+    doc order. Best-effort by contract: a failure for one session serves the
+    last title it had; only one that never had any stays without."""
     home = home or HOME
     now = now if now is not None else time.time()
     cache_path = cache_path or CACHE_FILE
-    deadline = now + RESOLVE_BUDGET_S
-    titles = load_cache(cache_path)
-    touched = False
+    deadline = time.monotonic() + RESOLVE_BUDGET_S
+    before = load_cache(cache_path)
+    titles = dict(before)
+    names = load_names(cache_path)
+    was = json.dumps(names, sort_keys=True)
     tasks = (doc.get("schedule") or {}).get("tasks") \
         if isinstance(doc.get("schedule"), dict) else None
-    ws_docs = doc.get("workspaces") or []
-    for wi, ws in enumerate(ws_docs):
-        if wi >= len(rows):
-            break
-        row = rows[wi]
+    todo = []
+    for ws, row in zip(doc.get("workspaces") or [], rows):
         raw = {a.get("pane_id"): a for a in row.get("agents", [])
                if isinstance(a, dict)}
         for out in ws.get("agents", []):
             a = raw.get(out.get("pane_id"))
-            if a is None:
-                continue
-            if time.monotonic() > deadline and "title" not in out:
-                continue            # over budget: leave fields off this round
+            if a is not None:
+                todo.append((out, a, row.get("label"), session_key(a, home)))
+    # who has no title yet comes first: a budget that runs out costs a
+    # refresh, never a name
+    todo.sort(key=lambda x: bool((names.get(x[3]) or {}).get("shown")))
+    for out, a, label, key in todo:
+        sid = session_sid(key)
+        if sid:
+            out["sid"] = sid
+        shown = (names.get(key) or {}).get("shown") if key else None
+        title = source = None
+        late = time.monotonic() > deadline
+        over = time.monotonic() > deadline + RESOLVE_HARD_S - RESOLVE_BUDGET_S
+        if over and not shown:
+            # a host seen for the first time, with gigabytes of transcripts:
+            # what the cache holds now, the rest with the next poll
+            held = titles.get(key) if key else None
+            if _cache_valid(held, None, key):
+                title, source = held["title"], held["source"]
+        elif not (late and shown):
             try:
                 title, source = resolve_agent(
-                    a, row.get("label"), tasks, titles=titles, home=home,
-                    now=now)
+                    a, label, tasks, titles=titles, home=home, now=now,
+                    names=names)
             except Exception:
-                continue
-            if title and source:
-                out["title"] = title
-                out["title_source"] = source
-                touched = True
-    if touched:
-        _save_cache(titles, cache_path)
+                title = source = None
+        if shown and (not title or source == "workspace"):
+            gone = titles.get(key)
+            gone = gone.get("cleared") if isinstance(gone, dict) else None
+            if shown.get("title") != gone:
+                title, source = shown.get("title"), shown.get("source")
+        if title and source:
+            out["title"] = title
+            out["title_source"] = source
+            if key and source != "workspace":
+                rec = names.setdefault(key, {})
+                rec["shown"] = {"title": title, "source": source}
+                if now - rec.get("at", 0) > 86400:
+                    rec["at"] = int(now)    # a day's stamp: no write per poll
+    changed = {k: v for k, v in titles.items() if before.get(k) is not v}
+    merge_cache(changed, before, cache_path)
+    names = {k: v for k, v in names.items()
+             if isinstance(v, dict) and now - v.get("at", now) < NAMES_KEEP_S}
+    if json.dumps(names, sort_keys=True) != was:
+        path = names_path(cache_path)
+        with _locked(path):
+            _set_aside(path)
+            # only a record of what files say: whoever read further wins
+            disk = load_names(cache_path)
+            for k, v in names.items():
+                d = disk.get(k)
+                if not isinstance(d, dict) or d.get("ino") != v.get("ino") \
+                        or d.get("off", 0) <= v.get("off", 0):
+                    disk[k] = v
+            _save_json(path, {"schema_version": NAMES_SCHEMA,
+                              "sessions": disk})
+
+
+def known_titles(home=None, cache_path=None):
+    """{session key: title} the host holds, for whoever lists sessions that
+    are not running (the usage record). Workspace fallbacks are not names."""
+    out = {}
+    for k, v in load_names(cache_path).items():
+        t = (v.get("shown") or {}).get("title") if isinstance(v, dict) else None
+        if t:
+            out[k] = t
+    for k, e in load_cache(cache_path).items():
+        if isinstance(e, dict) and e.get("title") \
+                and (e.get("source") == "manual" or k not in out) \
+                and _cache_valid(e, None):
+            out[k] = e["title"]
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -1827,6 +2381,11 @@ def enqueue_native(pane_id, title, kind="scheduled", now=None):
     if not t or not PANE_RE.match(pane_id or ""):
         return False
     now = now if now is not None else time.time()
+    with _locked(PENDING_FILE):
+        return _enqueue(pane_id, t, kind, now)
+
+
+def _enqueue(pane_id, t, kind, now):
     doc = _load_json(PENDING_FILE)
     entries = doc.get("entries") if doc.get("schema_version") \
         == PENDING_SCHEMA else []
@@ -1892,23 +2451,27 @@ def rename_session(pane_id, title, agent=None, home=None, now=None):
     if not key:
         return False, "session not identified"
     if title is None:
-        titles = load_cache()
-        prev = titles.get(key)
-        if isinstance(prev, dict) and prev.get("source") == "manual":
-            # a tombstone, not a delete: the manual name was also delivered
-            # into the harness's own session name, which must not resurface
-            # as "native" once the human has reset it
-            titles[key] = {"cleared": prev.get("title"),
-                           "at": int(now)}
-            _save_cache(titles)
+        with _locked(CACHE_FILE):
+            _set_aside(CACHE_FILE)
+            titles = load_cache()
+            prev = titles.get(key)
+            if isinstance(prev, dict) and prev.get("source") == "manual":
+                # a tombstone, not a delete: the manual name was also
+                # delivered into the harness's own session name, which must
+                # not resurface as "native" once the human has reset it
+                titles[key] = {"cleared": prev.get("title"),
+                               "at": int(now)}
+                _save_cache(titles)
         return True, None
     t = sanitize_title(title)
     if not t:
         return False, "empty title"
     start = _start_of(agent, key)
-    titles = load_cache()
-    _store(titles, key, t, "manual", start, pane_id)
-    _save_cache(titles)
+    with _locked(CACHE_FILE):
+        _set_aside(CACHE_FILE)
+        titles = load_cache()
+        _store(titles, key, t, "manual", start, pane_id)
+        _save_cache(titles)
     # native name too, when the pane is a live Pi session: the extension
     # picks the pending entry up within seconds. (An RPC route exists only
     # for headless `pi --mode rpc` sessions, which never host a herdr pane.)
@@ -1993,7 +2556,8 @@ def backfill(dry_run=False, home=None, cache_path=None, limit=512,
     home = home or HOME
     now = now if now is not None else time.time()
     cache_path = cache_path or CACHE_FILE
-    titles = load_cache(cache_path)
+    before = load_cache(cache_path)
+    titles = dict(before)
     derived = {"instruction": 0, "summary": 0}
     skipped = {"named": 0, "child": 0, "cached": 0, "underived": 0}
     claude = {"scanned": 0,
@@ -2017,8 +2581,8 @@ def backfill(dry_run=False, home=None, cache_path=None, limit=512,
         if _cache_valid(titles.get(path), None):
             skipped["cached"] += 1
             continue
-        turns = first_instructions(path, max_turns=1)
-        title = derive_title(turns[0]) if turns else None
+        turns = first_instructions(path, max_turns=FIRST_TURNS)
+        title, tier = derive_from_turns(turns)
         source = "instruction" if title else None
         if not title:
             skipped["underived"] += 1
@@ -2031,7 +2595,9 @@ def backfill(dry_run=False, home=None, cache_path=None, limit=512,
         if len(samples) < report_samples:
             samples.append(title)
         if not dry_run:
-            _store(titles, path, title, source, h.get("ts") or _safe_mtime(path))
+            e = _store(titles, path, title, source, h.get("ts"))
+            if tier == 2:
+                e.update(tier=2, turns=len(turns))
     # Claude Code transcripts: same migration, keyed by the session UUID
     # (the identity live panes carry), guarded the same way, cache-only.
     for path, uuid, _mt in _root_claude_sessions(home)[:limit]:
@@ -2043,8 +2609,8 @@ def backfill(dry_run=False, home=None, cache_path=None, limit=512,
         if native:
             claude["skipped"]["native"] += 1
             continue
-        turns = claude_first_instructions(path, max_turns=1)
-        title = derive_title(turns[0]) if turns else None
+        turns = claude_first_instructions(path, max_turns=FIRST_TURNS)
+        title, tier = derive_from_turns(turns)
         source = "instruction" if title else None
         if not title:
             claude["skipped"]["underived"] += 1
@@ -2057,12 +2623,14 @@ def backfill(dry_run=False, home=None, cache_path=None, limit=512,
         if len(samples) < report_samples:
             samples.append(title)
         if not dry_run:
-            _store(titles, uuid, title, source,
-                   _claude_session_start(path))
+            e = _store(titles, uuid, title, source, _claude_session_start(path))
+            if tier == 2:
+                e.update(tier=2, turns=len(turns))
     if not dry_run and (derived["instruction"] or derived["summary"]
                         or claude["derived"]["instruction"]
                         or claude["derived"]["summary"]):
-        _save_cache(titles, cache_path)
+        merge_cache({k: v for k, v in titles.items()
+                     if before.get(k) is not v}, before, cache_path)
     return {
         "dry_run": bool(dry_run),
         "scanned": scanned,

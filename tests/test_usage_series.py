@@ -218,14 +218,56 @@ class SeriesTests(base.Base):
         self.assertNotIn("rows", sec)
 
     def test_reply_stays_bounded(self):
-        for s in range(40):
+        for s in range(90):
             self.pi_session("s", "f%d" % s, "sid-%d" % s, [
                 ("m%d-%d" % (s, i), i * 900, U) for i in range(95)])
         d = self.series()
         self.assertEqual(len(d["sessions"]), tu.SERIES_SESSIONS)
         self.assertEqual(d["sessions_more"]["count"],
-                         40 - tu.SERIES_SESSIONS)
+                         90 - tu.SERIES_SESSIONS)
         self.assertLess(len(json.dumps(d, separators=(",", ":"))), 64 * 1024)
+
+    def test_every_provider_lists_its_own_and_the_rest_adds_up(self):
+        """A small provider used to fall off the list whole, and its own page
+        then called all of it unattributed."""
+        big = {"in": 9000, "out": 900, "cw": 90, "cr": 5}
+        for s in range(70):
+            self.pi_session("s", "f%d" % s, "sid-%d" % s, [("m%d" % s, 60 + s, big)])
+        for s in range(12):
+            self.codex([(300 + s, 50, 30, 2)], sid="cx-%d" % s)
+        d = self.series()
+        self.assertLessEqual(len(d["sessions"]), tu.SERIES_LISTED)
+        listed = {}
+        for row in d["sessions"]:
+            for m in row["by_model"]:
+                k = (m["provider"], m.get("model"))
+                listed[k] = [a + b for a, b in zip(listed.get(k, [0] * 4), m["t"])]
+        self.assertGreaterEqual(sum(
+            any(m["provider"] == "codex" for m in r["by_model"])
+            for r in d["sessions"]), tu.SERIES_EACH)
+        more = {(m["provider"], m.get("model")): m for m in d["sessions_more"]["by_model"]}
+        for row in d["rows"]:
+            k = (row["provider"], row.get("model"))
+            total = [sum(c[i] for c in row["b"]) for i in range(1, 5)]
+            rest = more.get(k, {"t": [0] * 4})["t"]
+            self.assertEqual(total, [a + b for a, b in zip(listed.get(k, [0] * 4), rest)], k)
+        self.assertEqual(d["sessions_more"]["tokens"],
+                         sum(sum(m["t"][:3]) for m in more.values()))
+
+    def test_a_running_codex_session_meets_its_record_and_its_title(self):
+        u = "11111111-2222-4333-8444-555555555501"
+        p = self.codex([(60, 500, 300, 20)], sid=u)
+        q = os.path.join(os.path.dirname(p), "rollout-2026-01-01T00-00-00-%s.jsonl" % u)
+        os.rename(p, q)
+        snap = {"agents": [{"agent": "codex", "pane_id": "w1:p4", "workspace_id": "w1",
+                            "agent_session": {"kind": "id", "value": u}}]}
+        self.assertEqual(tu._live_specs(snap, self.home),
+                         [(os.path.realpath(q), "codex", "w1:p4", "w1")])
+        import tendril_titles as tt
+        with mock.patch.object(tt, "known_titles", lambda home=None: {u: "Migrate billing"}):
+            row = tu.series("24h", snap=snap, now=NOW, home=self.home,
+                            cache_path=self.cache)["sessions"][0]
+        self.assertEqual((row["pane_id"], row["title"]), ("w1:p4", "Migrate billing"))
 
     def test_cli(self):
         for bad in ([], ["--series"], ["--series", "1h"],

@@ -341,7 +341,10 @@ class Precedence(TitlesTestBase):
         ]) + "\n")
         title, source = tt.resolve_agent(self._agent(path), "tendril", [],
                                          titles={}, home=self.home)
-        self.assertEqual((title, source), ("tendril · Pi", "workspace"))
+        # repointed (v0.3.5): this pinned a session called "tendril · Pi" for
+        # good because its first word was "ok". Its second turn is its task,
+        # and names it; two loose words from anywhere still never do.
+        self.assertEqual((title, source), ("CA field density drops", "instruction"))
 
     def test_workspace_fallback_and_omit(self):
         agent = self._agent(None, harness="pi")
@@ -544,7 +547,8 @@ class ClaudeTitles(TitlesTestBase):
 
     def test_no_summary_guess_when_instruction_rejects(self):
         """v2: two salient words from later turns are not evidence of what
-        a session is about — the honest workspace fallback names it."""
+        a session is about. Repointed (v0.3.5): a later turn that IS an
+        instruction is; "ok" before it no longer leaves the session unnamed."""
         self.write_claude(self.U1, [
             self._user(1_800_000_000, "ok", uuid="c1"),
             self._user(1_800_000_100,
@@ -552,7 +556,7 @@ class ClaudeTitles(TitlesTestBase):
         ])
         title, source = tt.resolve_agent(self._agent(self.U1), "tendril",
                                          [], titles={}, home=self.home)
-        self.assertEqual((title, source), ("tendril · Claude", "workspace"))
+        self.assertEqual((title, source), ("CA field density drops", "instruction"))
 
     def test_pane_reuse_guard_and_start_pin(self):
         old_start = 1_800_000_000
@@ -1241,6 +1245,213 @@ class PhoneLauncher(unittest.TestCase):
             self.assertEqual(refused, expect_refuse,
                              "argv %r → rc=%s out=%s err=%s"
                              % (argv, r.returncode, r.stdout, r.stderr))
+
+
+
+class Durability(TitlesTestBase):
+    """v0.3.5: a known name is not lost, wherever it stands in the file,
+    whatever else is written meanwhile, and never goes to another session."""
+
+    U = "11111111-2222-4333-8444-5555555555%02x"
+
+    def pi(self, n, first="Audit the capacity adapter math", extra=()):
+        rows = [{"type": "session", "version": 3, "id": "s%d" % n,
+                 "timestamp": "2026-10-01T00:00:00.000Z", "cwd": "/h"}]
+        if first:
+            rows.append({"type": "message", "id": "m", "timestamp":
+                         "2026-10-01T00:00:01.000Z", "message":
+                         {"role": "user", "content": first}})
+        rows += list(extra)
+        return os.path.realpath(self.write_pi(
+            "w/--h--/s%d.jsonl" % n, "".join(json.dumps(r) + "\n" for r in rows)))
+
+    def grow(self, path, size=700_000):
+        row = json.dumps({"type": "message", "message": {
+            "role": "assistant", "content": "x" * 2000}}) + "\n"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(row * (size // len(row)))
+
+    def poll(self, agents, now=None):
+        rows = [{"label": "ws", "agents": agents}]
+        doc = {"workspaces": [{"agents": [{"pane_id": a["pane_id"]}
+                                          for a in agents]}]}
+        tt.annotate_document(doc, rows, home=self.home, cache_path=self.cache,
+                             now=now)
+        return [(a.get("title"), a.get("title_source"))
+                for a in doc["workspaces"][0]["agents"]], doc
+
+    def agent(self, value, pane="w1:p1", harness="pi", kind="path"):
+        return {"agent": harness, "pane_id": pane,
+                "agent_session": {"kind": kind, "value": value}}
+
+    def test_a_name_given_mid_session_outlives_what_is_written_after_it(self):
+        path = self.pi(1)
+        self.grow(path)
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "session_info", "id": "n", "name":
+                                "Ledger rescue", "timestamp":
+                                "2026-10-01T01:00:00.000Z"}) + "\n")
+        a = self.agent(path)
+        self.assertEqual(self.poll([a])[0], [("Ledger rescue", "native")])
+        self.grow(path)
+        self.assertEqual(self.poll([a])[0], [("Ledger rescue", "native")])
+        # and to a host that never saw it before: the ends alone do not hold it
+        for n in ("session-names.json", os.path.basename(self.cache)):
+            p = os.path.join(os.path.dirname(self.cache), n)
+            if os.path.exists(p):
+                os.unlink(p)
+        self.assertEqual(self.poll([a])[0], [("Ledger rescue", "native")])
+
+    def test_a_manual_name_of_a_claude_session_survives_its_growth(self):
+        """39 of 60 real transcripts begin with a row that has no time. The
+        pin fell back to the file's mtime, and the name died with the next line."""
+        u = self.U % 1
+        p = self.write_claude(u, [{"type": "session-owner"}, {
+            "type": "user", "timestamp": "2026-10-01T00:00:00.000Z",
+            "message": {"role": "user", "content": "Fix the flaky ledger tests"}}])
+        a = self.agent(u, harness="claude", kind="id")
+        os.utime(p, (1_800_000_000, 1_800_000_000))
+        old, tt.CACHE_FILE = tt.CACHE_FILE, self.cache
+        try:
+            self.assertTrue(tt.rename_session("w1:p1", "Mine", agent=a,
+                                              home=self.home)[0])
+        finally:
+            tt.CACHE_FILE = old
+        os.utime(p, (1_800_009_000, 1_800_009_000))
+        self.assertEqual(self.poll([a])[0], [("Mine", "manual")])
+
+    def test_a_poll_never_writes_over_a_rename_made_meanwhile(self):
+        path = self.pi(2)
+        a = self.agent(path)
+        real = tt.resolve_agent
+        old, tt.CACHE_FILE = tt.CACHE_FILE, self.cache
+
+        def slow(*args, **kw):
+            out = real(*args, **kw)
+            tt.rename_session("w1:p1", "By hand", agent=a, home=self.home)
+            return out
+        tt.resolve_agent = slow
+        try:
+            self.poll([a])
+        finally:
+            tt.resolve_agent, tt.CACHE_FILE = real, old
+        self.assertEqual(self.poll([a])[0], [("By hand", "manual")])
+
+    def test_a_missing_file_a_failure_and_no_time_left_cost_no_name(self):
+        path = self.pi(3)
+        a = self.agent(path)
+        want = [("Audit the capacity adapter math", "instruction")]
+        self.assertEqual(self.poll([a])[0], want)
+        os.rename(path, path + ".away")
+        self.assertEqual(self.poll([a])[0], want)
+        os.rename(path + ".away", path)
+        real, budget = tt.resolve_agent, tt.RESOLVE_BUDGET_S
+        tt.resolve_agent = lambda *x, **k: 1 / 0
+        try:
+            self.assertEqual(self.poll([a])[0], want)
+        finally:
+            tt.resolve_agent = real
+        tt.RESOLVE_BUDGET_S = -1
+        try:
+            self.assertEqual(self.poll([a])[0], want)
+        finally:
+            tt.RESOLVE_BUDGET_S = budget
+
+    def test_a_reset_name_stays_reset(self):
+        path = self.pi(4, first="hi")
+        a = self.agent(path)
+        old, tt.CACHE_FILE = tt.CACHE_FILE, self.cache
+        try:
+            tt.rename_session("w1:p1", "Mine", agent=a, home=self.home)
+            self.assertEqual(self.poll([a])[0], [("Mine", "manual")])
+            tt.rename_session("w1:p1", None, agent=a, home=self.home)
+        finally:
+            tt.CACHE_FILE = old
+        self.assertEqual(self.poll([a])[0], [("ws · Pi", "workspace")])
+
+    def test_a_damaged_cache_is_kept_aside_not_written_over(self):
+        path = self.pi(5)
+        with open(self.cache, "w") as f:
+            f.write('{"titles": {"cut off')
+        self.poll([self.agent(path)])
+        d = os.path.dirname(self.cache)
+        self.assertTrue([n for n in os.listdir(d) if ".corrupt-" in n])
+        self.assertTrue(tt.load_cache(self.cache))
+
+    def test_the_task_names_the_session_as_soon_as_it_is_there(self):
+        path = self.pi(6, first="hi")
+        a = self.agent(path)
+        self.assertEqual(self.poll([a])[0][0][1], "workspace")
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "message", "message": {
+                "role": "user", "content": "Rebuild the search index"}}) + "\n")
+        self.assertEqual(self.poll([a])[0],
+                         [("Rebuild the search index", "instruction")])
+
+    def test_a_session_pi_has_not_written_yet_is_named_from_its_prompt(self):
+        path = os.path.join(os.path.realpath(self.home), "s", "new.jsonl")
+        a = self.agent(path)
+        self.assertEqual(self.poll([a])[0][0][1], "workspace")
+        left = tt._first_prompt_file(path, self.home)
+        os.makedirs(os.path.dirname(left), exist_ok=True)
+        with open(left, "w") as f:
+            json.dump({"turns": ["Rebuild the search index"]}, f)
+        want = [("Rebuild the search index", "instruction")]
+        self.assertEqual(self.poll([a])[0], want)
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "session", "id": "x", "timestamp":
+                                "2026-10-01T00:00:00.000Z"}) + "\n")
+        self.assertEqual(self.poll([a])[0], want)
+
+    def test_evidence_in_other_shapes(self):
+        for text, want in (
+                ("# TENDRIL LINK — P0 CONNECTIVITY RECOVERY", "Connectivity recovery"),
+                ("You are w01-a1-entry, a worker lane of TENDRIL Wave 01", "TENDRIL w01-a1-entry"),
+                ("Read docs/wave-01/tasks/g1-shell-core.md and execute it", "Read g1-shell-core"),
+                ("Where is the actual project manifest or state file?", "Project manifest"),
+                ("Is the path right? Fix the APK staging race", "Fix the APK staging race")):
+            self.assertEqual(tt.derive_from_turns([text])[0], want)
+        for text in ("hi", "Reply with exactly: OK", "/model", '{"method":"x"}', "ok"):
+            self.assertEqual(tt.derive_from_turns([text]), (None, 0), text)
+        long = tt.derive_from_turns(["# " + "Reconciliation of international ledgers " * 9])[0]
+        self.assertLessEqual(len(long), 40)
+
+    def test_codex_sessions_are_named_from_their_rollouts(self):
+        u = self.U % 7
+        d = os.path.join(self.home, ".codex", "sessions", "2026", "10", "01")
+        os.makedirs(d)
+        with open(os.path.join(d, "rollout-2026-10-01T00-00-00-%s.jsonl" % u), "w") as f:
+            for text in ("<environment_context>x", "Migrate the billing webhooks"):
+                f.write(json.dumps({"type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": text}]}}) + "\n")
+        a = self.agent(u, harness="codex", kind="id")
+        self.assertEqual(self.poll([a])[0],
+                         [("Migrate the billing webhooks", "instruction")])
+
+    def test_256_sessions_keep_their_own_names_in_any_order(self):
+        jobs = ("ledger", "search", "billing", "parser", "image", "release")
+        agents = [self.agent(self.pi(100 + i, "Repair %s module number%d"
+                                     % (jobs[i % 6], i)), "w%d:p%d" % (i // 40, i))
+                  for i in range(256)]
+        t0 = time.monotonic()
+        first, doc = self.poll(agents)
+        took = time.monotonic() - t0
+        self.assertEqual(len(set(first)), 256)
+        self.assertTrue(all("number%d" % i in t for i, (t, _s) in enumerate(first)))
+        sids = [a["sid"] for a in doc["workspaces"][0]["agents"]]
+        self.assertEqual(len(set(sids)), 256)
+        # moved to other panes, listed backwards: the session has the name
+        moved = [dict(a, pane_id="w9:p%d" % i) for i, a in enumerate(agents)][::-1]
+        t0 = time.monotonic()
+        again, doc2 = self.poll(moved)
+        self.assertEqual(again, first[::-1])
+        self.assertEqual([a["sid"] for a in doc2["workspaces"][0]["agents"]], sids[::-1])
+        print("256 titles: first poll %.2f s, next %.2f s" % (took, time.monotonic() - t0))
+        # another session in a known pane has nothing of the one before it
+        other = self.agent(self.pi(999, "hi"), agents[0]["pane_id"])
+        self.assertEqual(self.poll([other])[0], [("ws · Pi", "workspace")])
 
 
 if __name__ == "__main__":

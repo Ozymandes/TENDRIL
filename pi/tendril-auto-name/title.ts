@@ -62,6 +62,8 @@ export interface ConversationExcerpt {
   text: string;
   hasUserMessage: boolean;
   hasAssistantMessage: boolean;
+  /** TENDRIL: the person's words alone. What the model answered to "hi" is no evidence of a task. */
+  userText: string;
 }
 
 export function buildConversationExcerpt(
@@ -97,6 +99,7 @@ export function buildConversationExcerpt(
     text: compactStrings(lines, limits.maxConversationChars),
     hasUserMessage,
     hasAssistantMessage,
+    userText: selected.filter(({ role }) => role === "user").map(({ text }) => text).join("\n"),
   };
 }
 
@@ -138,7 +141,8 @@ export function buildTitlePrompt(conversation: string): string {
 Rules:
 - Return only the title, with no quotes, markdown, prefix, or explanation.
 - Use the conversation's language.
-- Use 3 to 8 words when practical.
+- Use 2 to 5 words, 40 characters at most.
+- Name the task, not the request for it. Add nothing the conversation does not say.
 - Describe the concrete task or outcome.
 - Preserve useful ticket IDs, project names, and technical terms.
 - Avoid generic titles such as "Coding Session", "New Task", or "Help Request".
@@ -146,6 +150,17 @@ Rules:
 
 Conversation:
 ${conversation}`;
+}
+
+/** Answers that name no session at all. */
+const GENERIC = /^(?:(?:new|untitled|coding|general|agent|chat|pi)\s+)*(?:session|task|chat|conversation|help(?: request)?|greetings?|hello|untitled|assistance)$/i;
+
+/** Something to name: not a greeting, not a command, not one word. */
+export function hasEvidence(text: string): boolean {
+  const t = text.trim();
+  if (!t || /^[/!]\S*$/.test(t)) return false;
+  if (/^(?:hi+|hey+|hello+|yo|ok(?:ay)?|thanks?|test(?:ing)?|continue|go(?: on)?|yes|no)\b[\s\S]{0,12}$/i.test(t)) return false;
+  return (t.match(/\p{L}{3,}/gu) ?? []).length >= 2 || (t.match(/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/gu) ?? []).length >= 3;
 }
 
 export function normalizeTitle(raw: string, maxTitleChars: number): string | undefined {
@@ -181,8 +196,12 @@ export function normalizeTitle(raw: string, maxTitleChars: number): string | und
   if (!title) return undefined;
 
   if (title.length > maxTitleChars) {
-    title = title.slice(0, maxTitleChars).replace(/\s+\S*$/, "").trim();
+    title = title.slice(0, maxTitleChars + 1).replace(/\s+\S*$/, "").trim();
+    // TENDRIL ADAPTATION 5: a cut name does not end on a word that waits for the next one
+    title = title.replace(/(?:\s+(?:a|an|the|and|or|of|for|to|in|on|at|by|with|from|as|is|via|into)|\s*[-–—:,&+/])+$/i, "").trim();
   }
+  if (title.length > maxTitleChars) title = title.slice(0, maxTitleChars);
+  if (GENERIC.test(title)) return undefined;
 
   if (title.length < 3) return undefined;
   return title;

@@ -156,7 +156,15 @@ pi_extension() {
     act "create $PI_EXT_DIR" mkdir -p "$PI_EXT_DIR" || return 1
     act "install $PI_EXT_DIR/tendril-session-title.ts" \
         install_atomic 644 "$PKG_DIR/pi/tendril-session-title.ts" \
-            "$PI_EXT_DIR/tendril-session-title.ts"
+            "$PI_EXT_DIR/tendril-session-title.ts" || return 1
+    # the opt-in naming extension: whoever installed it gets its fixes with
+    # everything else; nobody gets it who did not ask for it
+    if [ -f "$PI_EXT_DIR/tendril-auto-name/VERSION" ]; then
+        act "refresh $PI_EXT_DIR/tendril-auto-name" \
+            python3 "$PKG_DIR/bin/tendril_naming.py" install \
+                --source "$PKG_DIR/pi/tendril-auto-name" ||
+            say "  the naming extension was left as it is (remote-agents naming status)"
+    fi
 }
 
 # ---------------- herdr config merge (shared: install and upgrade) -------

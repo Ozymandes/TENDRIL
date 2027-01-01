@@ -98,6 +98,19 @@ function queue(title, kind) {
 	check(f.pi.name === null, "another pane's name is never applied");
 }
 
+// 6. the first prompt is left for the host until Pi has a file, and only then
+{
+	const { leavePrompt } = await import("./tendril-session-title.ts");
+	const file = path.join(home, "not-written-yet.jsonl");
+	const dir = path.join(state, "first-prompts");
+	check(leavePrompt(file, "hi") && leavePrompt(file, "Rebuild the index"), "prompts left");
+	const [name] = fs.readdirSync(dir);
+	check(JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")).turns) === JSON.stringify(["hi", "Rebuild the index"]), "in order");
+	check((fs.statSync(path.join(dir, name)).mode & 0o777) === 0o600, "readable by its owner only");
+	fs.writeFileSync(file, "{}");
+	check(!leavePrompt(file, "more"), "nothing is left once the file exists");
+}
+
 fs.rmSync(home, { recursive: true, force: true });
 if (failures > 0) {
 	console.log(`${failures} failure(s)`);

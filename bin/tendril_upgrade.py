@@ -265,7 +265,14 @@ def check_source(repo, recorded_branch):
     if ahead and behind:
         raise Refused("checkout diverged from upstream: %d local and %d "
                       "remote commit(s) - reconcile manually (the upgrade "
-                      "never rebases, resets or forces)" % (ahead, behind))
+                      "never rebases, resets or forces). To run the public "
+                      "release and keep this checkout as it is, install from "
+                      "a second one beside it: curl -fsSL https://raw."
+                      "githubusercontent.com/Ozymandes/TENDRIL/main/setup.sh "
+                      "| TENDRIL_SRC=~/.local/share/tendril/release sh "
+                      "(pairings, settings and sessions stay; ./install from "
+                      "%s goes back)"
+                      % (ahead, behind, repo))
     if ahead:
         raise Refused("%d local commit(s) not in the upstream branch - push "
                       "them first (the upgrade only fast-forwards)" % ahead)

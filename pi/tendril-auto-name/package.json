@@ -1,6 +1,6 @@
 {
   "name": "tendril-auto-name",
-  "version": "0.1.1-tendril.1",
+  "version": "0.1.1-tendril.2",
   "description": "TENDRIL's vendored adaptation of pi-auto-session-name: automatic Pi session naming, opt-in default-off, with host-readable provenance markers.",
   "type": "module",
   "private": true,

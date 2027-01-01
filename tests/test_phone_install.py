@@ -237,5 +237,88 @@ class NeverADirectoryUrl(InstallEnv):
                             f"raw URL literal does not name a file: {raw}")
 
 
+
+class PipedBootstrap(unittest.TestCase):
+    """`curl ... | sh`: the script and its commands share one input (v0.3.5).
+
+    A user's update stopped with "sh: 321: Syntax error: Unterminated quoted
+    string" after several steps had passed: Android's `cmd` had read the next
+    piece of the script."""
+
+    SCRIPTS = ("setup.sh", os.path.join("phone", "setup.sh"))
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tendril-piped-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.bin)
+        os.makedirs(self.home)
+
+    def stub(self, name, body):
+        p = os.path.join(self.bin, name)
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(p, 0o755)
+
+    def phone(self, script, greedy=None):
+        for t in ("termux-open", "termux-reload-settings", "am", "getprop",
+                  "ssh", "mosh", "pkg", "pm", "cmd", "ssh-keygen"):
+            eat = "head -c 700 >/dev/null; " if t == greedy else ""
+            body = {"cmd": "[ \"$3\" = packages ] && echo package:app.tendril.link versionCode:879; exit 0",
+                    "pm": "echo package:/data/app/x",
+                    "ssh-keygen": "touch \"$HOME/.ssh/id_ed25519\""}.get(t, "exit 0")
+            self.stub(t, eat + body)
+        signer = re.search(r"^ *LINK_SIGNER=([0-9a-f]{64})", script, re.M).group(1)
+        self.stub("curl", """while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; u=$1; shift; done
+case $u in *.json) echo '{"package":"app.tendril.link","versionCode":879,"versionName":"9","sha256":"x","size":1,"signer_sha256":"%s"}' > "$o";; *) echo "${CURL_BODY:-echo hi}" > "$o";; esac""" % signer)
+        env = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin",
+               "PREFIX": "/data/data/com.termux/files/usr", "TERMUX_VERSION": "9"}
+        env.update(getattr(self, "extra", {}))
+        return subprocess.run(["sh"], input=script, capture_output=True,
+                              text=True, env=env, timeout=60)
+
+    def read(self, rel):
+        with open(os.path.join(REPO, rel)) as f:
+            return f.read()
+
+    def test_no_command_can_eat_the_script(self):
+        script = self.read("phone/setup.sh")
+        for greedy in (None, "pkg", "cmd", "pm", "am", "getprop",
+                       "termux-reload-settings"):
+            r = self.phone(script, greedy)
+            self.assertEqual(r.returncode, 0, "%s: %s%s" % (greedy, r.stdout, r.stderr))
+            self.assertIn("Phone ready.", r.stdout, greedy)
+
+    def test_a_download_that_was_cut_off_changes_nothing(self):
+        script = self.read("phone/setup.sh")
+        body = script.index("main() {")
+        for part in range(1, 12):
+            cut = script[:body + (len(script) - body) * part // 12]
+            r = self.phone(cut)
+            self.assertNotIn("\u2713", r.stdout, "a step ran")
+            self.assertEqual(os.listdir(self.home), [])
+
+    def test_a_damaged_launcher_never_replaces_the_one_that_works(self):
+        os.makedirs(os.path.join(self.home, "bin"))
+        mine = os.path.join(self.home, "bin", "tendril")
+        with open(mine, "w") as f:
+            f.write("echo works\n")
+        self.extra = {"CURL_BODY": "if true; then echo 'cut"}
+        r = self.phone(self.read("phone/setup.sh"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unchanged", r.stdout)
+        with open(mine) as f:
+            self.assertEqual(f.read(), "echo works\n")
+
+    def test_both_bootstraps_run_only_when_they_are_whole(self):
+        for rel in self.SCRIPTS:
+            lines = [x for x in self.read(rel).splitlines() if x.strip()]
+            self.assertEqual(lines[-1], 'main "$@" </dev/null', rel)
+            top = [x for x in lines[:lines.index("main() {")]
+                   if not x.startswith("#")]
+            self.assertEqual(top, ["set -u"], rel)
+
+
 if __name__ == "__main__":
     unittest.main()

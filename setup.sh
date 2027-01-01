@@ -23,6 +23,14 @@
 
 set -u
 
+# The whole script is one function, called on its last line. Under `curl | sh`
+# the shell reads its script from the same pipe every command started here
+# has as its input: one that reads (pkg, Android's pm and cmd) swallowed the
+# next lines, and setup ended in the middle with "Unterminated quoted string".
+# Now the shell has all of it before anything runs, nothing here can read it,
+# and a download that was cut off changes nothing.
+main() {
+
 REPO_URL=${TENDRIL_REPO_URL:-https://github.com/Ozymandes/TENDRIL.git}
 REF=${TENDRIL_REF:-main}
 SRC=${TENDRIL_SRC:-$HOME/.local/share/tendril/src}
@@ -285,3 +293,5 @@ if have_tty; then
     exec "$BIN/tendril" --pair < /dev/tty
 fi
 "$BIN/tendril" --pair --no-wait
+}
+main "$@" </dev/null

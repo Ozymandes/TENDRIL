@@ -548,7 +548,7 @@ class OptionalSections(unittest.TestCase):
                          # session_cwd, optional sections, titles last
                          ["subagents", "etag", "session_cwd", "capacity",
                           "schedule", "health", "usage_attribution",
-                          "titles"])
+                          "titles", "wide"])
         self.assertLessEqual(ra._doc_bytes(doc), ra._SNAPSHOT_MAX_BYTES)
 
     def test_capacity_refresh_token_is_last_and_only_when_supported(self):
@@ -574,7 +574,7 @@ class OptionalSections(unittest.TestCase):
             caps = doc["capabilities"]
             self.assertEqual("capacity_refresh" in caps, supported)
             if supported:
-                self.assertEqual(caps[-2:], ["titles", "capacity_refresh"])
+                self.assertEqual(caps[-3:], ["titles", "capacity_refresh", "wide"])
 
     def test_failed_refresh_is_an_error_not_an_empty_provider_list(self):
         def boom():
@@ -611,7 +611,108 @@ class OptionalSections(unittest.TestCase):
         self.assertNotIn("capacity", doc)
         self.assertNotIn("schedule", doc)
         self.assertNotIn("health", doc)
-        self.assertEqual(doc["capabilities"], ["subagents", "etag", "session_cwd", "titles"])
+        self.assertEqual(doc["capabilities"], ["subagents", "etag", "session_cwd", "titles", "wide"])
+
+
+
+class WideSnapshot(unittest.TestCase):
+    """v0.3.5: the whole population reaches the phone, whatever its size."""
+
+    def doc(self, n, per=40):
+        import random
+        rnd = random.Random(7)
+        words = [w.strip(".,") for w in (__doc__ or "x").split()] + ["ledger", "parser"]
+
+        def agent(i):
+            say = lambda k: " ".join(rnd.choice(words) for _ in range(k))
+            return {"pane_id": "w%d:p%d" % (i // per, i), "tab_id": "w%d:t%d" % (i // per, i),
+                    "agent": "pi", "harness": "pi", "focused": False, "prompt_ready": True,
+                    "status": ("working", "idle", "done", "blocked")[i % 4],
+                    "sid": "%012x" % rnd.getrandbits(48), "title": (say(5) + " %d" % i)[-48:],
+                    "title_source": "instruction", "model": "claude-opus-5-6",
+                    "provider": "claude", "effort": "medium", "started_at": 1_800_000_000 + i * 37,
+                    "context_tokens": rnd.randrange(200_000), "output_tokens": rnd.randrange(90_000),
+                    "activity": say(5)[:64], "trail": "PTTRTTEPTTRT", "cost_usd": rnd.random(),
+                    "cwd": "/home/u/Projects/" + say(1) + "-%d" % i, "cwd_source": "session",
+                    "events": [{"kind": "tool", "tool": "bash", "at": 1_800_000_000 + rnd.randrange(9999)} for _ in range(12)],
+                    "children": [{"id": "%08x" % rnd.getrandbits(32), "name": say(2), "status": "done",
+                                  "started_at": 1_800_000_000 + rnd.randrange(9999)} for _ in range(i % 5)]}
+        rows = [agent(i) for i in range(n)]
+        return {"version": 3, "host": "h", "generated_at": 1, "capabilities": ["etag"],
+                "capacity": {"providers": []}, "schedule": {"tasks": []},
+                "usage": {"sessions": [{"key": "%016x" % rnd.getrandbits(64), "tokens": {"in": rnd.randrange(10**7)}} for _ in range(min(n, 300))]},
+                "workspaces": [{"id": "w%d" % w, "label": "w%d" % w, "agents": rows[w * per:(w + 1) * per]}
+                               for w in range((n + per - 1) // per)]}
+
+    def unpack(self, line):
+        import base64
+        import gzip
+        return json.loads(gzip.decompress(base64.b64decode(json.loads(line)["gz"])))
+
+    def test_every_session_and_name_fits_what_termux_hands_over(self):
+        for n in (0, 1, 4, 32, 33, 64, 128, 256, 1000):
+            doc = self.doc(n)
+            want = [(a["pane_id"], a["title"], a["status"], a["sid"])
+                    for w in doc["workspaces"] for a in w["agents"]]
+            t0 = time.monotonic()
+            line = ra._fit_wide(doc)
+            took = time.monotonic() - t0
+            got = self.unpack(line)
+            self.assertLessEqual(len(line), 100 * 1024)
+            self.assertEqual([(a["pane_id"], a["title"], a["status"], a["sid"])
+                              for w in got["workspaces"] for a in w["agents"]], want)
+            self.assertIn("capacity", got)
+            self.assertIn("schedule", got)
+            if n <= 128:
+                self.assertNotIn("shed", got, n)
+            print("%4d sessions: %6d B plain, %5d B on the wire, %.2f s, shed %s"
+                  % (n, len(json.dumps(got)), len(line), took, got.get("shed", [])))
+
+    def test_the_phones_own_fixture(self):
+        """TENDRIL_WIRE_OUT=<file> writes this host's answer for 256 sessions:
+        the Android tests read it (app/src/test/resources/wire)."""
+        d = self.doc(256)
+        for w in d["workspaces"]:
+            w["label"] = "space " + w["id"][1:]
+            for a in w["agents"]:
+                for c in a["children"]:
+                    c["harness"] = "pi"
+        d.update(generated_at=1_800_020_000, etag="0123456789abcdef",
+                 capabilities=["etag", "titles", "wide"])
+        line = ra._fit_wide(d)
+        self.assertEqual(sum(len(w["agents"]) for w in self.unpack(line)["workspaces"]), 256)
+        if os.environ.get("TENDRIL_WIRE_OUT"):
+            with open(os.environ["TENDRIL_WIRE_OUT"], "w") as f:
+                f.write(line + "\n")
+
+    def test_the_verb_packs_answers_unchanged_and_says_what_plain_left_out(self):
+        big = self.doc(256)
+        with mock.patch.object(ra, "_snapshot_doc", lambda cap=True: (json.loads(json.dumps(big)), 0)):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(ra.main_args(["snapshot", "--wide"]) if hasattr(ra, "main_args")
+                                 else ra._snapshot_cmd(wide=True), 0)
+            etag = self.unpack(out.getvalue())["etag"]
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                ra._snapshot_cmd(if_none_match=etag, wide=True)
+            self.assertTrue(json.loads(out.getvalue())["not_modified"])
+
+        def fake_run(args, timeout=6):
+            if args[1:] == ["api", "snapshot"]:
+                snap = json.loads(json.dumps(SNAPSHOT))
+                body = snap["result"]["snapshot"]
+                one = body["agents"][0]
+                body["agents"] = [dict(one, pane_id="%s:p%d" % (one["workspace_id"], i), cwd="/home/u/" + "d%d" % i * 60) for i in range(256)]
+                return 0, json.dumps(snap), ""
+            return 0, "status: running\n", ""
+        with mock.patch.object(ra, "HERDR", "herdr"), mock.patch.object(ra, "run", fake_run):
+            plain, _ = ra._snapshot_doc()
+            wide, _ = ra._snapshot_doc(cap=False)
+        self.assertEqual(plain["shed"], ["plain"])
+        self.assertNotIn("shed", wide)
+        for doc in (plain, wide):
+            self.assertEqual(sum(len(w["agents"]) for w in doc["workspaces"]), 256)
 
 
 if __name__ == "__main__":

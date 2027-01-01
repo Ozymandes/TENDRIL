@@ -2,6 +2,49 @@
 
 All notable changes to TENDRIL are documented here.
 
+## v0.3.5 — One instrument, one language
+
+Host 0.3.5 + **TENDRIL Link 0.3.5**. Either works with a 0.3.3 or 0.3.4 on the
+other side; everything below needs both.
+
+**Every session, however many**
+
+- The app stopped at 32 sessions a workspace, and the host left out detail,
+  Capacity, Schedule and in the end titles once its answer passed 64 KB, at
+  some forty busy sessions. The host now packs its answer; 256 sessions are
+  63 KB with nothing left out. Measured with a real Herdr: 256 sessions, each
+  with its own name, in 0.26 s.
+- Live has one map and a search over all sessions beside it. A dense workspace
+  stands by state and counts what it does not draw.
+- Sessions of one project no longer each read all its files again.
+
+**A name stays**
+
+- Names given in the middle of a long session, names of Claude sessions (their
+  files grow, and the cache was tied to the file's time) and renames made while
+  a poll was writing used to get lost. A name is read once, kept with the
+  session it belongs to, and written under a lock.
+- The first message with a task in it names the session, before the first
+  answer. A brief, a heading or a question names it as well as an instruction.
+  Codex sessions have names and meet their own usage records.
+- The optional naming extension asks when the task arrives, tries again within
+  bounds, and waits out a provider's limit once for the whole machine
+  (`remote-agents naming status` says until when). Names are 2 to 5 words.
+
+**One page for every provider**: live capacity over recorded activity and its
+allocation, by session or project, with the same filters over both. The week
+names its own models and sessions. What the host lists and what it only counts
+add up for every provider.
+
+**Also**: the task editor opens on the next minute the host can keep; On reset
+and Capacity are one card; notifications are switched where they are listed;
+the engraving runs on under the names.
+
+**Setup**: `curl | sh` could lose part of its own script to a command that read
+from the same pipe ("Unterminated quoted string"). It cannot any more, a
+download that was cut off changes nothing, and a damaged launcher never
+replaces a working one.
+
 ## v0.3.4 — Nocturne, the instrument pass (2026-12)
 
 **TENDRIL Link 0.3.4.** The host is the one of 0.3.3 with a new number: nothing

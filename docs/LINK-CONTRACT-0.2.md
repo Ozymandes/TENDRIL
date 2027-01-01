@@ -375,3 +375,18 @@ v0.3.1 adds two optional keys beside it, only when `last_stop` is present:
 - `"last_stop_at"` — the stop record's own time (host epoch seconds), exact where the wire previously offered only the newest event.
 
 Sources: pi assistant messages (`stopReason` + `errorMessage` on one record) and Claude Code API-error records (`isApiErrorMessage: true`, failed request reports `stop_reason: "stop_sequence"`, error text in `message.content[].text` — normalised to an error stop). A failed TOOL call inside a turn is a timeline event, never a stop, and sets none of these keys. Pre-upgrade host caches carry no class word: the fields stay omitted for a stop scanned before the upgrade until the next stop is scanned (no forced rescan). Shedding: the trio (`last_stop`, `last_stop_detail`, `last_stop_at`) sheds as one unit with the other telemetry keys — after `cwd`, before titles (§11).
+
+## v0.3.5 additions (all optional, all additive)
+
+- Capability `wide`: the host answers `snapshot --wide [--if-none-match <etag>]`
+  with `{"z":1,"gz":"<base64 of the gzipped document>"}`, at most 92 KB, because
+  Termux hands an app at most 100 KB of a command's output. The launcher's form
+  is `tendril [<alias>] snapshot wide [etag]`; a launcher that does not know it
+  exits 2 before it dials, and the app goes on with the plain form.
+- `sid` on an agent: 12 hex digits of a digest of its session's identity. A pane
+  may hold another session later; a title belongs to the `sid`.
+- `shed`: kinds of detail left out so that every session fits. In the wide form,
+  first of all that of sessions at rest; sessions, states, titles, capacity and
+  schedule never. `["plain"]` = the plain form had to be cut at its 64 KB.
+- `usage`: `title` on a session; in `--series`, `sessions_more.by_model` with
+  `count` and `t` for each provider and model of the sessions not listed.
